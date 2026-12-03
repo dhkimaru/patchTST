@@ -637,3 +637,18 @@ def test_panel_is_computed_once_for_polls_close_together(lab, monkeypatch):  # n
     server.hpo_changed()  # a button changed the queue
     assert server.hpo_fragment() == "page 2"
     assert server.hpo_fragment(max_age=0) == "page 3"  # an old one is computed again
+
+
+def test_report_leaves_search_runs_out(lab, tmp_path):  # noqa: F811
+    """A study's 150 trials drawn as an experiment made the report build take minutes (it grows with the square of
+    the trials) and kept the lab server busy; the report lists regular experiments only."""
+
+    from ald_lab.report.collect import find_experiments
+
+    paths, split_path = lab
+    base = _config(tmp_path, split_path, models=["ridge"])
+    run_experiment(base, paths, devices=["cpu"])
+    hpo.run_study(_study(tmp_path, base, name="x1_in_report", trials=2, enqueue=[]), paths, devices=["cpu"])
+    finished, running = find_experiments(paths.work_root)
+    names = [e.name for e in finished] + [r["name"] for r in running]
+    assert "synthetic" in names and "x1_in_report" not in names

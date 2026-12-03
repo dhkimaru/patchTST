@@ -213,6 +213,18 @@ def _order(name: str) -> tuple[int, str]:
     return (EXPERIMENT_ORDER.index(base) if base in EXPERIMENT_ORDER else len(EXPERIMENT_ORDER), name)
 
 
+def _is_search(exp_dir: Path) -> bool:
+    """A run of the hyperparameter search (``study: hpo:…``) or one of its follow-ups (``hpo_top:``, ``hpo_ref:``).
+    A study holds 150 trials; drawn as an experiment its sections grow with the square of the trials (16 s for one
+    synthetic study, minutes on the server) and keep the lab server busy, so the report leaves them out."""
+
+    try:
+        doc = yaml.safe_load((exp_dir / "experiment.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    return str(doc.get("study") or "").startswith("hpo")
+
+
 def find_experiments(work_root: Path, *, include_smoke: bool = False, only: list[str] | None = None,
                      examples: bool = True) -> tuple[list[Experiment], list[dict[str, Any]]]:
     """Latest finished run of each experiment, plus experiments still running (no summary yet)."""
@@ -227,6 +239,8 @@ def find_experiments(work_root: Path, *, include_smoke: bool = False, only: list
         if exp.name.removesuffix("_smoke").endswith(HP_SUFFIX):  # dashboard runs: cumulative records only
             continue
         stamps = sorted((p for p in exp.iterdir() if p.is_dir()), reverse=True)
+        if stamps and _is_search(stamps[0]):  # 극한 탐색: its trials live in the search panel and hpo_<name>.txt
+            continue
         done = [s for s in stamps if (s / "summary.json").is_file()]
         if stamps and stamps[0] not in done:
             jobs = _read_json(stamps[0] / "jobs.json") or []
