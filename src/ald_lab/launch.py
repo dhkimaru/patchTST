@@ -437,6 +437,19 @@ def list_requests(work_root: Path, *, include_hidden: bool = False) -> list[dict
 
 
 FINISHED = ("done", "failed", "cancelled")
+# The queue never waits longer than this for the report after a request, or for one result summary script: a report
+# that kept the worker busy for 9 days (11-24, search trials drawn as experiments) held up the next requests.
+REPORT_TIMEOUT_MINUTES = 20
+RESULT_SCRIPT_TIMEOUT_MINUTES = 30
+
+
+def _call(cmd: list[str], *, minutes: float, **kwargs: Any) -> int | str:
+    """Run a command to the end or until ``minutes`` pass (then it is stopped): its exit code, or "timeout"."""
+
+    try:
+        return subprocess.call(cmd, timeout=minutes * 60, **kwargs)
+    except subprocess.TimeoutExpired:
+        return "timeout"
 
 
 def hide_request(work_root: Path, request_id: str) -> str:
@@ -644,8 +657,9 @@ def run_request(folder: Path, *, poll: float = 3.0) -> dict[str, Any]:
     if status == "done" and doc.get("report"):
         note = f"대시보드 실행 완료: {doc.get('memo') or doc['name']}"
         with (folder / "report.log").open("ab") as log:
-            code = subprocess.call([sys.executable, "-c", _REPORT, "--work-root", str(work_root), "--note", note],
-                                   stdout=log, stderr=subprocess.STDOUT, cwd=str(PROJECT_ROOT), env=os.environ.copy())
+            code = _call([sys.executable, "-c", _REPORT, "--work-root", str(work_root), "--note", note],
+                         minutes=REPORT_TIMEOUT_MINUTES, stdout=log, stderr=subprocess.STDOUT, cwd=str(PROJECT_ROOT),
+                         env=os.environ.copy())
         record = update_request(folder, report_returncode=code)
     return record
 
@@ -684,8 +698,8 @@ def run_result_scripts(work_root: Path, scripts: tuple[str | Path, ...] | None =
             log.write(f"\n== {path.name} {_now():%Y-%m-%d %H:%M:%S}\n".encode("utf-8"))
             log.flush()
             begin = time.time()
-            code = subprocess.call([sys.executable, str(path)], stdout=log, stderr=subprocess.STDOUT,
-                                   stdin=subprocess.DEVNULL, cwd=str(PROJECT_ROOT), env=env)
+            code = _call([sys.executable, str(path)], minutes=RESULT_SCRIPT_TIMEOUT_MINUTES, stdout=log,
+                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=str(PROJECT_ROOT), env=env)
             status["scripts"].append({"name": path.name, "returncode": code, "seconds": round(time.time() - begin, 1)})
             save()
     status["finished"] = _now().isoformat(timespec="seconds")

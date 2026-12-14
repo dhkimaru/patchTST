@@ -28,6 +28,12 @@ TRIALS = 150
 # A setting that only fits in memory by splitting its batch (500 patches, batch 2048) can need 3~5 min per epoch,
 # 100 times the current setting; without a limit one such trial could take a GPU for half a day.
 TRIAL_MINUTES = 120
+# A finished study whose best trial beats the record by more than max(5 %, 2 seed SD) queues its top-5 confirmation
+# (seeds 42 · 43 · 44, the normal training path) right after itself.
+CONFIRM = {"k": 5, "seeds": [42, 43, 44], "min_gain_pct": 5.0}
+# Studies run again under the record's own data conditions (12-14): the first run searched on the configs base, whose
+# input set differed from the dashboard run that holds the record, and its current-setting trial missed the record.
+RERUN = {"dcs": "MFCMon_DCS"}
 
 # Model size and regularization (both tasks). PatchTST with every signal of a patch in one token (channel mixing):
 # channel-independent was 6x worse in the previous project and 164 times slower here, so it is not searched.
@@ -105,6 +111,7 @@ def study(name: str, target: str, base: str, objective: str, common: dict, ref_e
         "space": common["space"],
         "enqueue_from": {"experiment": ref_experiment, "metric": objective, "min_seeds": 2},
         "saturation": {"window": 50, "min_gain_pct": 1.0},
+        "confirm": CONFIRM,
     }
 
 
@@ -121,6 +128,11 @@ def main() -> None:
         docs.append(study(f"x1_vs_{key}_cycle", target, "g1_virtual_sensor_res05_cycleonly", "mae", VS_COMMON,
                           "g1_virtual_sensor_res05_cycleonly",
                           f"가상 센서 {target} 0.5초 사이클 전용 모델: 사이클 안 MAE 기준 극한 탐색"))
+    for key, target in RERUN.items():
+        docs.append(study(f"x1r_vs_{key}_cycle", target, "g1_virtual_sensor_res05_cycleonly", "mae", VS_COMMON,
+                          "g1_virtual_sensor_res05_cycleonly",
+                          f"가상 센서 {target} 0.5초 사이클 전용 모델: 사이클 안 MAE 기준 극한 탐색 "
+                          "(기록 run과 같은 데이터 조건으로 다시)"))
     for key, target in VS_1S.items():
         docs.append(study(f"x1_vs_{key}", target, "g1_virtual_sensor", "mae", VS_COMMON, "g1_virtual_sensor",
                           f"가상 센서 {target} 1초 공정 전체 모델: 극한 탐색 (검증 MAE)"))

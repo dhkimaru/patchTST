@@ -301,6 +301,8 @@ def queue_html(work_root: Path, limit: int = 60, *, live: bool = True) -> str:
             bar = (f'<div class="lab-bar"><i style="width:{100 * min(1, done / total):.1f}%"></i></div>'
                    f'<div class="sub">작업 {done} / {total} 완료{_remaining(q)}</div>')
         times = [f"요청 {q['created'][5:16].replace('T', ' ')}"]
+        if q.get("report_returncode") == "timeout":
+            times.append("보고서 다시 만들기는 시간 제한으로 멈춤 (학습 결과는 그대로)")
         if q.get("started"):
             times.append(f"시작 {q['started'][11:16]}")
         if q.get("finished"):
@@ -419,6 +421,12 @@ def _hpo_result(row: dict[str, Any]) -> str:
     elif "상위 5개 확정" in pending:
         i = pending["상위 5개 확정"]
         lines.append(f"<div class='sub'>상위 5개 확정: {'실행 중' if i['status'] == 'running' else str(i['place'] + 1) + '번째로 대기'}</div>")
+    cv = row.get("cv")
+    if cv and cv.get("folds"):
+        lines.append(f"<div class='sub'>교차검증: {r.e(cv['verdict'])}</div>")
+    elif "교차검증 확인" in pending:
+        i = pending["교차검증 확인"]
+        lines.append(f"<div class='sub'>교차검증 확인: {'실행 중' if i['status'] == 'running' else str(i['place'] + 1) + '번째로 대기'}</div>")
     check = row.get("refcheck")
     if "재현 확인" in pending and not (check and check.get("common")):
         i = pending["재현 확인"]
@@ -497,6 +505,12 @@ def hpo_html(paths: Any, *, live: bool = True) -> str:
                 and c["complete"] and not row.get("top") and not waiting):
             acts.append(f'<button type="button" class="pl-btn" data-arm="한 번 더 누르면 넣습니다" data-hpo-top="{name}" '
                         'title="탐색 상위 5개 설정을 seed 42·43·44로 다시 학습해 결과를 확정합니다 (대기열)">상위 5개 확정</button>')
+        cv_waiting = any(i["kind"] == "교차검증 확인" for i in row.get("followups") or [])
+        if (live and state not in ("running", "queued", "new") and row.get("has_reference_source") and c["complete"]
+                and not row.get("cv") and not cv_waiting):
+            acts.append(f'<button type="button" class="pl-btn" data-arm="한 번 더 누르면 넣습니다" data-hpo-cv="{name}" '
+                        'title="지금 설정과 이 탐색의 최고 설정(확정했으면 그 설정)을 교차검증 5묶음 × seed 3개로 비교합니다 '
+                        '(대기열, 요청 10건): 검증 run에서 찾은 개선이 다른 run에서도 유지되는지 확인">교차검증 확인</button>')
         started.append(f"<tr><td>{box}</td><td title='{r.e(row.get('description') or '')}'>{title}</td><td>{state_cell}</td>"
                        f"<td>{progress}</td><td>{_hpo_result(row)}</td><td class='lab-hpo-acts'>{' '.join(acts)}</td></tr>")
 
@@ -515,7 +529,7 @@ def hpo_html(paths: Any, *, live: bool = True) -> str:
     if other:
         groups.append("".join(other))
     folded = (f'<details class="more lab-hpo-new" data-key="hpo-new"><summary><b>아직 넣지 않은 탐색 {len(fresh)}개</b> '
-              "(펼쳐서 체크한 뒤 아래 버튼으로 넣기)</summary><div class='tw'><table class='lab-hpo lab-hpo-newt'>"
+              "(펼쳐서 넣을 순서대로 체크한 뒤 아래 버튼으로 넣기, 체크 옆 숫자가 순서)</summary><div class='tw'><table class='lab-hpo lab-hpo-newt'>"
               + "".join(groups) + "</table></div></details>" if fresh else "")
     note = ('<p class="sub">기록 = 누적 기록에서 지금 설정의 seed 평균(탐색 전 기준). 탐색 최고는 trial 하나(seed 1개) 값이라 '
             "흔들림이 크고, <b>상위 5개 확정</b>(seed 3개)으로 다시 학습한 값이 결론입니다. %는 기록 대비이며 음수가 나아진 것입니다. "
@@ -659,6 +673,7 @@ get('/api/meta').then(meta=>{M=meta;$('lab-offline').hidden=true;$('lab-live').h
 // two clicks instead of a browser dialog (a page can block dialogs): the first click arms the button for 5 s and
 // pauses the refresh, the second one acts
 let HPO_HOLD=0;
+let PICKS=[];  // checked studies in the order they were clicked: the queue takes them in that order
 function arm(b,fn){if(b.classList.contains('armed')){b.classList.remove('armed');HPO_HOLD=0;fn();return;}
   const text=b.textContent;b.classList.add('armed');b.textContent=b.dataset.arm;HPO_HOLD=Date.now()+5000;
   setTimeout(()=>{if(b.classList.contains('armed')){b.classList.remove('armed');b.textContent=text;}},5000);}
@@ -671,15 +686,22 @@ function hpo(){const box=$('lab-hpo');if(!box||Date.now()<HPO_HOLD)return;
     box.innerHTML=html;box.querySelectorAll('.lab-hpo-pick').forEach(i=>{if(keep.has(i.value))i.checked=true;});
     box.querySelectorAll('details[data-key]').forEach(d=>{if(open.has(d.dataset.key))d.open=true;});
     const sc2=box.querySelector('.lab-hpo-scroll');if(sc2){sc2.scrollTop=top;sc2.scrollLeft=left;}
+    const mark=()=>box.querySelectorAll('.lab-hpo-pick').forEach(i=>{let s=i.parentElement.querySelector('.lab-pick-n');
+      if(!s){s=document.createElement('span');s.className='lab-pick-n sub';i.after(s);}const n=PICKS.indexOf(i.value);s.textContent=n<0?'':' '+(n+1);});
+    PICKS=PICKS.filter(n=>keep.has(n));mark();
+    box.querySelectorAll('.lab-hpo-pick').forEach(i=>i.onchange=()=>{PICKS=PICKS.filter(n=>n!==i.value);if(i.checked)PICKS.push(i.value);mark();});
     const m=box.querySelector('#lab-hpo-actions .lab-msg');if(m)m.textContent=msg;
     const say=t=>{const x=box.querySelector('#lab-hpo-actions .lab-msg');if(x)x.textContent=t;};
     const gpus=()=>F?[...F.gpus].sort().join(',')||'cpu':'auto';
     const done=(b,text)=>r=>{say(r.error?'오류: '+r.error:text);if(b)b.disabled=false;queue();hpo();};
-    const sub=box.querySelector('[data-hpo-submit]');if(sub)sub.onclick=()=>{const names=[...box.querySelectorAll('.lab-hpo-pick:checked')].map(i=>i.value);
+    const sub=box.querySelector('[data-hpo-submit]');if(sub)sub.onclick=()=>{const checked=[...box.querySelectorAll('.lab-hpo-pick:checked')].map(i=>i.value);
+      const names=[...PICKS.filter(n=>checked.includes(n)),...checked.filter(n=>!PICKS.includes(n))];
       if(!names.length){say('넣을 탐색을 하나 이상 체크하세요 (아래 "아직 넣지 않은 탐색"을 펼치면 보입니다)');return;}
-      arm(sub,()=>{sub.disabled=true;say('대기열에 넣는 중…');post('/api/hpo/submit',{names:names,gpus:gpus(),report:true}).then(done(sub,'대기열에 넣었습니다: '+names.join(', ')));});};
+      arm(sub,()=>{sub.disabled=true;say('대기열에 넣는 중…');post('/api/hpo/submit',{names:names,gpus:gpus(),report:false}).then(r=>{if(!r.error)PICKS=[];done(sub,'체크한 순서대로 대기열에 넣었습니다: '+names.join(', '))(r);});});};
     box.querySelectorAll('[data-hpo-top]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
       post('/api/hpo/top',{name:b.dataset.hpoTop,k:5,seeds:'42,43,44',gpus:gpus()}).then(done(null,b.dataset.hpoTop+': 상위 5개 확정을 대기열에 넣었습니다'));}));
+    box.querySelectorAll('[data-hpo-cv]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
+      post('/api/hpo/cvcheck',{name:b.dataset.hpoCv,gpus:gpus()}).then(done(null,b.dataset.hpoCv+': 교차검증 확인을 대기열에 넣었습니다 (요청 10건)'));}));
     box.querySelectorAll('[data-q-stop]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
       post('/api/cancel',{id:b.dataset.qStop}).then(done(null,'멈추는 중입니다 (극한 탐색은 다시 넣으면 이어서 합니다)'));}));
     box.querySelectorAll('[data-q-cancel]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;

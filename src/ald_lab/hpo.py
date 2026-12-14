@@ -79,6 +79,8 @@ class StudySpec:
     enqueue: list[dict[str, Any]] = field(default_factory=list)
     enqueue_from: dict[str, Any] = field(default_factory=dict)
     saturation: dict[str, Any] = field(default_factory=dict)
+    # Queue the top-k confirmation by itself when a finished study beats its record: {k, seeds, min_gain_pct}.
+    confirm: dict[str, Any] = field(default_factory=dict)
     path: Path | None = None
 
     @property
@@ -145,7 +147,8 @@ def load_study(path: str | Path) -> StudySpec:
         pruner=dict(doc.get("pruner") or {}), fixed=dict(doc.get("fixed") or {}),
         space={str(k): _norm_dist(str(k), v) for k, v in (doc.get("space") or {}).items()},
         train=dict(doc.get("train") or {}), enqueue=[dict(e) for e in doc.get("enqueue") or []],
-        enqueue_from=dict(doc.get("enqueue_from") or {}), saturation=dict(doc.get("saturation") or {}), path=path,
+        enqueue_from=dict(doc.get("enqueue_from") or {}), saturation=dict(doc.get("saturation") or {}),
+        confirm=dict(doc.get("confirm") or {}), path=path,
     )
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", spec.name):
         raise StudyError("name may use letters, digits, '_', '-', '.' only")
@@ -196,13 +199,46 @@ def is_study_file(path: str | Path) -> bool:
 
 # ----------------------------------------------------------------------------- experiment and trials
 
-def study_experiment(spec: StudySpec, *, smoke: bool = False):
-    """The base experiment narrowed to the study's target, model and input set (trials override per job)."""
+def record_run(spec: StudySpec, paths: LabPaths, *, ledger: pd.DataFrame | None = None) -> dict[str, Any] | None:
+    """The cumulative-record row of the study's current setting (``enqueue_from``): mean, seeds, settings, inputs and
+    the folder of one of its runs. None without ``enqueue_from`` or a record."""
+
+    conf = spec.enqueue_from
+    if not conf:
+        return None
+    rows = reference_rows(paths.work_root, str(conf["experiment"]), model=spec.model,
+                          metric=str(conf.get("metric", spec.objective)), min_seeds=int(conf.get("min_seeds", 1)),
+                          ledger=ledger)
+    rows = rows[rows["target"] == spec.target] if len(rows) else rows
+    return rows.iloc[0].to_dict() if len(rows) else None
+
+
+def study_base_doc(spec: StudySpec, paths: LabPaths | None = None) -> tuple[dict[str, Any], str]:
+    """The experiment document a study (and its confirmation runs) builds on, and where it came from.
+
+    A study measured against a record uses the record run's own experiment file, so its data conditions (input set,
+    region, exclusions, training defaults) are the ones the record was trained with. Runs started from the dashboard
+    keep a chosen input set as their default, which the configs base does not know; searching on the configs base
+    made the current-setting trial 23~43% worse than its record (12-14). Without a record: the configs base."""
+
+    if paths is not None and spec.enqueue_from:
+        row = record_run(spec, paths)
+        source = Path(str(row["exp_dir"])) / "experiment.yaml" if row else None
+        if source is not None and source.is_file():
+            return yaml.safe_load(source.read_text(encoding="utf-8")) or {}, str(source)
+    base = _base_path(spec.base)
+    return yaml.safe_load(base.read_text(encoding="utf-8")) or {}, str(base)
+
+
+def study_experiment(spec: StudySpec, *, smoke: bool = False, paths: LabPaths | None = None):
+    """The base experiment narrowed to the study's target, model and input set (trials override per job). With
+    ``paths`` the base is the record run's experiment file when the study has one (:func:`study_base_doc`)."""
 
     from .training.config import ModelSpec, apply_smoke, load_experiment
     from .training.trainer import TrainSettings
 
-    cfg = load_experiment(_base_path(spec.base))
+    _, source = study_base_doc(spec, paths)
+    cfg = load_experiment(Path(source))
     if spec.target not in cfg.targets and not smoke:
         raise StudyError(f"{spec.target} is not a target of {spec.base}")
     cfg.name = spec.name
@@ -388,17 +424,18 @@ def reference_rows(work_root: Path, experiment: str, *, model: str = "patchtst",
     if not len(led):
         return pd.DataFrame()
     led = led.assign(context=led["context_seconds"].astype(str),
-                     train=led["train"].fillna("") if "train" in led else "")
+                     train=led["train"].fillna("") if "train" in led else "",
+                     inputs=led["inputs"].fillna("") if "inputs" in led else "")
     rows = []
-    for (target, settings, train, context, input_set), g in led.groupby(
-            ["target", "settings", "train", "context", "input_set"]):
+    for (target, settings, train, context, input_set, inputs), g in led.groupby(
+            ["target", "settings", "train", "context", "input_set", "inputs"]):
         values = g[metric].astype(float)
         mean = float(values.mean())
         sd = float(values.std(ddof=1)) if len(values) > 1 else None
         per_seed = {int(s): float(v) for s, v in g.groupby("seed")[metric].mean().items()}
         fit = g["fit_minutes"].dropna() if "fit_minutes" in g else pd.Series(dtype=float)
         rows.append({"target": target, "unit": g["unit"].iloc[0], "settings": settings, "train": train,
-                     "per_seed": per_seed, "fit_minutes": float(fit.mean()) if len(fit) else None,
+                     "inputs": inputs, "per_seed": per_seed, "fit_minutes": float(fit.mean()) if len(fit) else None,
                      "params": g["params"].iloc[0], "context_seconds": float(g["context_seconds"].iloc[0]),
                      "input_set": input_set, "seeds": int(g["seed"].nunique()), "metric": metric, "mean": mean,
                      "sd": sd, "sd_pct": (sd / mean * 100) if sd is not None and mean else None,
@@ -425,7 +462,7 @@ def save_reference_rows(paths: LabPaths, experiment: str, model: str, rows: pd.D
     all_rows = sorted(merged.values(), key=lambda r: (str(r.get("experiment")), r["target"]))
     _write_json(ref_path, {"updated": datetime.now().isoformat(timespec="seconds"), "rows": all_rows})
     table = pd.DataFrame(all_rows).reindex(columns=["experiment", "target", "unit", "metric", "seeds", "mean", "sd",
-                                                    "sd_pct", "context_seconds", "settings", "train"])
+                                                    "sd_pct", "context_seconds", "inputs", "settings", "train"])
     reports = Path(paths.work_root) / "reports"
     reports.mkdir(parents=True, exist_ok=True)
     (reports / "hpo_reference.txt").write_text(
@@ -453,7 +490,7 @@ def record_baseline(spec: StudySpec, paths: LabPaths, cache: dict[str, Any] | No
     rows = json.loads(path.read_text(encoding="utf-8")).get("rows", []) if path.is_file() else []
     for r in rows:
         if (f"{r.get('experiment')}|{r.get('model', spec.model)}|{r.get('target')}|{r.get('metric', metric)}" == key
-                and r.get("mean") is not None):
+                and r.get("mean") is not None and "inputs" in r):  # rows saved before inputs were kept: redo
             return r
     if time.time() - _BASELINE_MISS.get(key, 0.0) < 600:  # looked a few minutes ago and found nothing
         return None
@@ -567,7 +604,7 @@ def enqueue_reference(spec: StudySpec, paths: LabPaths, cfg: Any = None, study: 
     """Put the current setting (REF_VERSION) first in line unless the study already has it. True when queued.
     Works on a running study too: its workers take the waiting trial next."""
 
-    cfg = cfg or study_experiment(spec)
+    cfg = cfg or study_experiment(spec, paths=paths)
     study = study or open_study(spec, paths, max_epochs=max_epochs_of(spec, cfg))
     if any(int(t.user_attrs.get("ref_version", 1)) >= REF_VERSION and t.user_attrs.get("role") == "reference"
            for t in study.get_trials(deepcopy=False)):
@@ -727,8 +764,14 @@ def run_study(path: str | Path, paths: LabPaths, *, devices: list[str], trials: 
         spec.trials = min(spec.trials, 3)
         spec.pruner = {**spec.pruner, "min_resource": 1}
         spec.sampler = {**spec.sampler, "n_startup_trials": 1}
-    cfg = study_experiment(spec, smoke=smoke)
+    cfg = study_experiment(spec, smoke=smoke, paths=paths)
     cfg.name = spec.name
+    _, source = study_base_doc(spec, paths)
+    study_dir(paths, spec.name).mkdir(parents=True, exist_ok=True)
+    _write_json(study_dir(paths, spec.name) / "data_source.json",  # which experiment file the trials train on
+                {"source": source, "from_record": source != str(_base_path(spec.base)), "inputs": str(cfg.inputs),
+                 "region": cfg.region, "split": str(cfg.raw.get("data", {}).get("split")),
+                 "written": datetime.now().isoformat(timespec="seconds")})
     exp_dir = Path(paths.work_root) / "experiments" / spec.name / datetime.now().strftime("%Y%m%d-%H%M%S")
     exp_dir.mkdir(parents=True, exist_ok=True)
     (exp_dir / "experiment.yaml").write_text(yaml.safe_dump(cfg.raw, allow_unicode=True, sort_keys=False),
@@ -806,6 +849,13 @@ def run_study(path: str | Path, paths: LabPaths, *, devices: list[str], trials: 
         while not queue.empty():
             collect(queue.get_nowait())
     summarize(cfg, results, exp_dir, journal, wall_seconds=time.perf_counter() - started)
+    if not smoke and spec.confirm:
+        try:
+            auto_confirm(spec, paths, gpus=",".join(d.removeprefix("cuda:") for d in devices)
+                         if all(d.startswith("cuda") for d in devices) else "cpu")
+        except Exception as exc:  # noqa: BLE001  (the study itself is done; the decision is only a convenience)
+            _write_json(study_dir(paths, spec.name) / "auto_confirm.json",
+                        {"queued": False, "reason": f"자동 확정 판단 실패: {type(exc).__name__}: {exc}"})
     report_study(spec, paths, exp_dir=exp_dir, journal=journal, run={**run_info, "finished": True})
     return exp_dir
 
@@ -1106,6 +1156,20 @@ def _actual(t: Any) -> dict[str, Any]:
     return dict(t.user_attrs.get("actual") or t.params)
 
 
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except ValueError:
+        return None
+
+
+def compute_notes(trials: list[Any]) -> dict[str, int]:
+    """How many trials needed the memory fallback (batch in pieces) or stopped at the per-trial time limit."""
+
+    return {"batch_split": sum(1 for t in trials if int(t.user_attrs.get("batch_parts") or 1) > 1),
+            "time_limit": sum(1 for t in trials if t.user_attrs.get("train_status") == "TIME_LIMIT")}
+
+
 def report_study(spec: StudySpec | str | Path, paths: LabPaths, *, exp_dir: Path | None = None,
                  journal: Any = None, importance: bool = True, run: dict[str, Any] | None = None) -> dict[str, Any]:
     """Saturation curve, importances, top trials and pace of a study → ``work/hpo/<name>/summary.*`` and
@@ -1160,6 +1224,10 @@ def report_study(spec: StudySpec | str | Path, paths: LabPaths, *, exp_dir: Path
                  "ref_version": t.user_attrs.get("ref_version")} for t in top],
         "failures": failures(spec, trials, paths),
         "references": reference_trials(spec, paths, trials),
+        "data_source": _read_json_file(study_dir(paths, spec.name) / "data_source.json"),
+        "auto_confirm": _read_json_file(study_dir(paths, spec.name) / "auto_confirm.json"),
+        "cv_check": cv_results(spec, paths),
+        "compute": compute_notes(trials),
         "refcheck": refcheck_results(spec, paths),
         "updated": datetime.now().isoformat(timespec="seconds"),
     }
@@ -1218,6 +1286,18 @@ def study_text(summary: dict[str, Any]) -> str:
         end = (f" · 남은 {pace['left']}개 예상 {_minutes(pace['eta_min'])} (끝 {pace['eta_at'].replace('T', ' ')})"
                if pace.get("left") else "")
         lines.append(f"[진행] trial당 {_minutes(pace['per_trial_min'])} ({pace['basis']}){end}")
+    source = summary.get("data_source")
+    if source:
+        where = ("누적 기록의 지금 설정 run이 쓴 실험 파일 그대로" if source.get("from_record")
+                 else "configs의 기준 실험 파일 (누적 기록 없음)")
+        lines.append(f"[데이터 조건] {where}: 입력 {source.get('inputs')}, 구간 {source.get('region')}, "
+                     f"분할 {source.get('split')}")
+    else:
+        lines.append("[데이터 조건] configs의 기준 실험 파일 (12-14 이전 탐색: 누적 기록 run과 입력 세트가 다를 수 있음)")
+    comp = summary.get("compute") or {}
+    if comp.get("batch_split") or comp.get("time_limit"):
+        lines.append(f"[메모리·시간] batch를 조각내 학습한 trial {comp.get('batch_split', 0)}개, "
+                     f"trial 시간 제한에 걸린 trial {comp.get('time_limit', 0)}개")
     lines.append("")
     best, ref = summary.get("best"), summary.get("reference")
     if best:
@@ -1267,6 +1347,19 @@ def study_text(summary: dict[str, Any]) -> str:
             note = "  (탐색 seed)" if seed == check["study_seed"] else ""
             lines.append(f"{seed:>8d}  {_fmt(check['record'].get(seed)):>10s}  {_fmt(check['rerun'].get(seed)):>10s}{note}")
         lines.append(f"판정: {check['verdict']}")
+    auto = summary.get("auto_confirm")
+    if auto:
+        lines += ["", f"[자동 확정] {auto.get('reason')}" + (f" (요청 {', '.join(auto.get('ids') or [])})"
+                                                             if auto.get("queued") else "")]
+    cv = summary.get("cv_check")
+    if cv and cv.get("folds"):
+        head = (f"[교차검증 확인] 지금 설정과 새 설정을 교차검증 묶음마다 seed 평균으로 비교 (검증 {cv['metric']}, "
+                "기록 run의 데이터 조건)")
+        lines += ["", head, "    묶음    지금 설정      새 설정    변화"]
+        for f in cv["folds"]:
+            change = f"{f['change_pct']:+.1f}%" if f.get("change_pct") is not None else "-"
+            lines.append(f"{f['fold']:>8}  {_fmt(f.get('current')):>10s}  {_fmt(f.get('best')):>10s}  {change:>7s}")
+        lines.append(f"판정: {cv['verdict']}")
     fails = summary.get("failures") or []
     if fails:
         kinds = ", ".join(f"{k} {v}" for k, v in failure_kinds(fails).items())
@@ -1422,6 +1515,9 @@ def request_label(q: dict[str, Any]) -> tuple[str, str | None]:
     match = re.match(r"^(.*)_top\d+(?:_w.*)?$", name)
     if match:
         return "상위 5개 확정", match.group(1)
+    match = re.match(r"^(.*)_cv\d+_(?:cur|best)$", name)
+    if match:
+        return "교차검증 확인", match.group(1)
     return "실험", None
 
 
@@ -1531,6 +1627,7 @@ def studies_status(paths: LabPaths, folder: Path | None = None) -> dict[str, Any
             "request": req.get("id") if req else None, "request_status": req.get("status") if req else None,
             "report": f"hpo_{spec.name}.txt", "finished": 0, "counts": None, "progress": None,
             "has_reference_source": bool(spec.enqueue_from), "refcheck": None, "record": None, "top": None,
+            "cv": None,
         }
         journal = study_dir(paths, spec.name) / "study.journal"
         if journal.is_file():
@@ -1546,7 +1643,8 @@ def studies_status(paths: LabPaths, folder: Path | None = None) -> dict[str, Any
                 _STATUS_CACHE[spec.name] = (key, info)
             row.update(info)
         for key_name, reader, extra in (("record", record_baseline, (ledger_cache,)),
-                                        ("refcheck", refcheck_results, ()), ("top", top_results, ())):
+                                        ("refcheck", refcheck_results, ()), ("top", top_results, ()),
+                                        ("cv", cv_results, ())):
             try:  # each can exist before the study ever ran
                 row[key_name] = reader(spec, paths, *extra)
             except Exception as exc:  # noqa: BLE001  (a half-written file: try again on the next refresh)
@@ -1591,7 +1689,7 @@ def top_configs(spec: StudySpec | str | Path, paths: LabPaths, *, k: int = 5, se
                   key=lambda t: t.value)[:k]
     if not done:
         raise StudyError(f"{spec.name}: 완료된 trial이 없습니다")
-    base = yaml.safe_load(_base_path(spec.base).read_text(encoding="utf-8"))
+    base, _ = study_base_doc(spec, paths)  # the data conditions the study searched under
     groups: dict[tuple[float, str | None], list[dict[str, Any]]] = {}
     for rank, t in enumerate(done, start=1):
         params = {**spec.fixed, **t.params, **dict(t.user_attrs.get("extra_params") or {})}
@@ -1722,6 +1820,144 @@ def refcheck_results(spec: StudySpec, paths: LabPaths) -> dict[str, Any] | None:
     return out
 
 
+def auto_confirm(spec: StudySpec, paths: LabPaths, *, gpus: str = "auto") -> dict[str, Any]:
+    """After a finished study: queue its top-k confirmation (several seeds, the normal training path) to run right
+    after the running request when the best trial beats the record by more than max(min_gain_pct, 2 seed SD).
+    A trial is one seed on the validation runs, so a smaller gain is not worth retraining. The decision is kept in
+    ``work/hpo/<name>/auto_confirm.json`` and shown in the report."""
+
+    from optuna.trial import TrialState
+
+    from .launch import move_to_front, queue_dir, submit, update_request
+
+    conf = spec.confirm
+    previous = _read_json_file(study_dir(paths, spec.name) / "auto_confirm.json")
+    if previous and previous.get("queued"):  # a finished study run again must not queue the confirmation twice
+        return previous
+    out: dict[str, Any] = {"queued": False, "decided": datetime.now().isoformat(timespec="seconds")}
+    done = [t for t in open_study(spec, paths).get_trials(deepcopy=False) if t.state == TrialState.COMPLETE]
+    row = record_run(spec, paths)
+    if not done or row is None:
+        out["reason"] = "완료 trial 또는 누적 기록이 없어 넣지 않음"
+    else:
+        best, mean = min(float(t.value) for t in done), float(row["mean"])
+        sd_pct = float(row["sd"]) / mean * 100 if row.get("sd") is not None and not pd.isna(row["sd"]) and mean else 0.0
+        need = max(float(conf.get("min_gain_pct", 5.0)), 2 * sd_pct)
+        gain = (mean - best) / mean * 100 if mean else 0.0
+        out.update(best=best, record=mean, gain_pct=gain, need_pct=need)
+        if gain < need:
+            out["reason"] = f"최고 trial이 기록보다 {gain:.1f}% 나음, 기준 {need:.1f}%(max(최소 개선, seed 편차 2배)) 미달이라 넣지 않음"
+        else:
+            seeds = [int(s) for s in conf.get("seeds") or [42, 43, 44]]
+            docs = top_configs(spec, paths, k=int(conf.get("k", 5)), seeds=seeds)
+            per_job, workers = full_trial_minutes(spec, paths), _workers(gpus)
+            ids = []
+            for doc in docs:
+                record = submit(paths.work_root, doc, gpus=gpus, source="auto")
+                if per_job:
+                    jobs = len(doc["models"]) * len(doc["seeds"])
+                    update_request(queue_dir(paths.work_root) / record["id"],
+                                   estimate_minutes=round(per_job * -(-jobs // workers), 2))
+                ids.append(record["id"])
+            for request_id in reversed(ids):  # the first document ends up first in line
+                move_to_front(paths.work_root, request_id)
+            out.update(queued=True, ids=ids, reason=f"최고 trial이 기록보다 {gain:.1f}% 나음(기준 {need:.1f}%): "
+                                                     f"상위 {conf.get('k', 5)}개 확정을 다음 차례로 넣음")
+    study_dir(paths, spec.name).mkdir(parents=True, exist_ok=True)
+    _write_json(study_dir(paths, spec.name) / "auto_confirm.json", out)
+    return out
+
+
+CV_SPLITS = "split_v2_cv{}"
+
+
+def _best_confirmed(spec: StudySpec, paths: LabPaths, context_seconds: float) -> tuple[dict[str, Any], float]:
+    """Job params and window length of the study's best setting: the best of the top-k confirmation when it ran,
+    else the best trial."""
+
+    from optuna.trial import TrialState
+
+    done = sorted((t for t in open_study(spec, paths).get_trials(deepcopy=False) if t.state == TrialState.COMPLETE),
+                  key=lambda t: t.value)
+    if not done:
+        raise StudyError(f"{spec.name}: 완료된 trial이 없습니다")
+    pick = done[0]
+    top = top_results(spec, paths)
+    match = re.search(r"_r(\d+)$", str((top or {}).get("label") or ""))
+    if match and int(match.group(1)) <= len(done):
+        pick = done[int(match.group(1)) - 1]  # top_configs ranks the trials the same way
+    params = {**spec.fixed, **pick.params, **dict(pick.user_attrs.get("extra_params") or {})}
+    params.pop(INPUT_KEY, None)
+    return materialize(params, context_seconds)
+
+
+def cv_check_docs(spec: StudySpec, paths: LabPaths, *, folds: list[int] | None = None,
+                  seeds: list[int] | None = None) -> list[dict[str, Any]]:
+    """Experiments that set the current setting (the record) and the study's best setting side by side on the
+    cross-validation folds, under the record run's data conditions: does the gain found on the validation runs hold
+    on other runs? One experiment per fold and setting (an experiment has one window length)."""
+
+    row = record_run(spec, paths)
+    if row is None:
+        raise StudyError(f"{spec.name}: 누적 기록에 지금 설정이 없습니다")
+    base, _ = study_base_doc(spec, paths)
+    best_params, best_context = _best_confirmed(spec, paths, float((base.get("window") or {}).get("context_seconds", 192)))
+    settings = (("cur", "지금 설정", dict(row["params"] or {}), float(row["context_seconds"]), {}),
+                ("best", "탐색 최고 설정", best_params, best_context, dict(spec.train)))
+    docs = []
+    for fold in folds or [1, 2, 3, 4, 5]:
+        for tag, name, params, context, train in settings:
+            doc = copy.deepcopy(base)
+            doc["name"] = f"{spec.name}_cv{fold}_{tag}"
+            doc["targets"] = [spec.target]
+            doc["seeds"] = [int(s) for s in seeds or [42, 43, 44]]
+            doc.setdefault("data", {})["split"] = CV_SPLITS.format(fold)
+            doc.setdefault("window", {})["context_seconds"] = float(context)
+            doc["train"] = {**(doc.get("train") or {}), **train}
+            doc["study"] = f"hpo_cv:{spec.name}"
+            doc["description"] = f"{spec.name} 교차검증 {fold}: {name}"
+            doc["models"] = [{"name": spec.model, "label": f"{spec.model}_{tag}", "params": params}]
+            docs.append(doc)
+    return docs
+
+
+def cv_results(spec: StudySpec, paths: LabPaths) -> dict[str, Any] | None:
+    """Fold by fold seed means of the current and the best setting (:func:`cv_check_docs`), with a verdict:
+    adopt when the best setting is lower on at least 4 of 5 folds and on average."""
+
+    from .ledger import _run_rows
+
+    root = Path(paths.work_root) / "experiments"
+    if not root.is_dir() or not any(root.glob(f"{spec.name}_cv*_cur")):
+        return None
+    folds = []
+    for fold in range(1, 6):
+        values: dict[str, float | None] = {}
+        for tag in ("cur", "best"):
+            seeds: dict[int, float] = {}
+            folder = root / f"{spec.name}_cv{fold}_{tag}"
+            for exp_dir in sorted(p for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []:
+                for r in _run_rows(exp_dir, None):
+                    v = r.get(spec.objective)
+                    if r["model"] == spec.model and r.get("job_status", "ok") == "ok" and v is not None and not pd.isna(v):
+                        seeds[int(r["seed"])] = float(v)
+            values[tag] = float(np.mean(list(seeds.values()))) if seeds else None
+        if values["cur"] is None and values["best"] is None:
+            continue
+        change = ((values["best"] - values["cur"]) / values["cur"] * 100
+                  if values["cur"] and values["best"] is not None else None)
+        folds.append({"fold": f"cv{fold}", "current": values["cur"], "best": values["best"], "change_pct": change})
+    done = [f for f in folds if f["change_pct"] is not None]
+    if len(done) < 5:
+        verdict = f"{len(done)}/5 묶음 끝남, 결과 기다리는 중"
+    else:
+        wins = sum(1 for f in done if f["change_pct"] < 0)
+        mean = float(np.mean([f["change_pct"] for f in done]))
+        verdict = (f"새 설정이 5묶음 중 {wins}묶음에서 나음, 평균 {mean:+.1f}%: "
+                   + ("채택 권장" if wins >= 4 and mean < 0 else "채택 보류 (다른 run에서 이득이 유지되지 않음)"))
+    return {"metric": spec.objective, "folds": folds, "verdict": verdict}
+
+
 # ----------------------------------------------------------------------------- CLI
 
 def _csv(value: str | None) -> list[str] | None:
@@ -1748,6 +1984,11 @@ def main(argv: list[str] | None = None) -> int:
     p_top.add_argument("--study-tag", help="실험 YAML의 study 값 (기본 hpo_top:<탐색 이름>, 빈 값이면 본 기록)")
     p_top.add_argument("--out", help="저장 폴더 (기본: configs/experiments)")
     p_top.add_argument("--submit", action="store_true", help="대기열에 바로 넣는다")
+    p_cv = sub.add_parser("cvcheck", help="지금 설정과 탐색 최고 설정을 교차검증 5묶음에서 비교하는 실험 (대기열)")
+    p_cv.add_argument("study")
+    p_cv.add_argument("--folds", default="1,2,3,4,5")
+    p_cv.add_argument("--seeds", default="42,43,44")
+    p_cv.add_argument("--submit", action="store_true", help="대기열에 바로 넣는다")
     p_req = sub.add_parser("requeue-reference",
                            help="지금 설정 trial을 (다시) 맨 앞에 넣는다 · 실행 중인 탐색에도 바로 들어감")
     p_req.add_argument("study")
@@ -1782,6 +2023,21 @@ def main(argv: list[str] | None = None) -> int:
             print(study_text(report_study(args.study, paths)))
         else:
             print(write_overview(paths).read_text(encoding="utf-8"))
+        return 0
+    if args.command == "cvcheck":
+        spec = load_study(args.study)
+        docs = cv_check_docs(spec, paths, folds=[int(f) for f in _csv(args.folds) or []],
+                             seeds=[int(s) for s in _csv(args.seeds) or []])
+        for doc in docs:
+            print(f"{doc['name']}: {doc['description']} (seed {doc['seeds']}, window {doc['window']['context_seconds']:g}초)")
+            if args.submit:
+                from .launch import submit
+
+                print(f"  대기열: {submit(paths.work_root, doc, gpus='auto', source='hpo')['id']}")
+        if args.submit:
+            from .launch import ensure_worker
+
+            ensure_worker(paths.work_root)
         return 0
     if args.command == "top":
         docs = top_configs(args.study, paths, k=args.k, seeds=[int(s) for s in _csv(args.seeds) or []],

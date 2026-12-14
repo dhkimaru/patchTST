@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -330,6 +331,31 @@ class Lab:
                                       estimate_minutes=round(per_job * -(-jobs // hpo._workers(gpus)), 2))
         return {"ids": [r["id"] for r in records]}
 
+    def hpo_cvcheck(self, form: dict[str, Any]) -> dict[str, Any]:
+        """Queue the cross-validation check of a finished study: the current and the best setting on 5 folds."""
+
+        from . import hpo
+
+        name = str(form.get("name") or "")
+        files = {p.stem: p for p in hpo.study_files()}
+        if name not in files:
+            raise launch.LaunchError(f"탐색 설정이 없습니다: {name}")
+        spec = hpo.load_study(files[name])
+        try:
+            docs = hpo.cv_check_docs(spec, self.paths)
+            row = hpo.record_run(spec, self.paths) or {}
+        except hpo.StudyError as exc:
+            raise launch.LaunchError(str(exc)) from exc
+        gpus = str(form.get("gpus") or "auto")
+        records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=False,
+                                     data_root=self.paths.data_root, source="dashboard")
+        fit = row.get("fit_minutes")
+        for doc, record in zip(docs, records):  # seeds train side by side; about one record training each
+            if fit is not None and math.isfinite(float(fit)):
+                launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
+                                      estimate_minutes=round(float(fit) * -(-len(doc["seeds"]) // hpo._workers(gpus)), 2))
+        return {"ids": [r["id"] for r in records]}
+
     def queue_next(self, form: dict[str, Any]) -> dict[str, Any]:
         return {"priority": launch.move_to_front(self.paths.work_root, str(form.get("id") or ""))}
 
@@ -495,6 +521,8 @@ def make_handler(lab: Lab) -> type[BaseHTTPRequestHandler]:
                     self._json(lab.hpo_requeue(form))
                 elif url.path == "/api/hpo/refcheck":
                     self._json(lab.hpo_refcheck(form))
+                elif url.path == "/api/hpo/cvcheck":
+                    self._json(lab.hpo_cvcheck(form))
                 elif url.path == "/api/queue/next":
                     self._json(lab.queue_next(form))
                 elif url.path == "/api/rebuild":

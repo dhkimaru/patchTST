@@ -19,7 +19,7 @@ from .launch import HP_SUFFIX, read_request
 from .training.selection import unit_of
 
 BASE_COLUMNS = ("when", "experiment", "base", "stamp", "status", "source", "memo", "task", "target", "unit", "model",
-                "label", "input_set", "seed", "settings", "train", "mae", "improvement_pct", "mae_cycle", "mae_other",
+                "label", "input_set", "inputs", "seed", "settings", "train", "mae", "improvement_pct", "mae_cycle", "mae_other",
                 "test_mae", "fit_minutes", "n_params", "context_seconds", "study", "exp_dir", "job_id")
 
 
@@ -33,6 +33,20 @@ def _read_json(path: Path) -> Any:
 def _when(stamp: str) -> pd.Timestamp | None:
     when = pd.to_datetime(stamp, format="%Y%m%d-%H%M%S", errors="coerce")
     return None if pd.isna(when) else when
+
+
+def inputs_name(config: dict[str, Any], input_set: str | None) -> str:
+    """The input signals a job really used, by name: a run started from the dashboard with one input set stores it
+    as the experiment's default (job input set "default"), so the name alone would hide whether that was all, A_plus …"""
+
+    data = config.get("data") or {}
+    if input_set and input_set != "default":
+        spec = (data.get("input_sets") or {}).get(input_set, input_set)
+    else:
+        spec = data.get("inputs", "all")
+    if isinstance(spec, (list, tuple)):
+        return f"목록 {len(spec)}개"
+    return str(spec)
 
 
 def settings_text(params: dict[str, Any]) -> str:
@@ -86,6 +100,7 @@ def _run_rows(exp_dir: Path, request: dict[str, Any] | None) -> list[dict[str, A
             "target": job["target"], "unit": unit_of(job["target"], res.get("unit")), "model": job["model"],
             "label": job.get("label"),
             "input_set": job.get("input_set", "default"), "seed": job.get("seed"),
+            "inputs": inputs_name(config, job.get("input_set", "default")),
             "settings": settings_text(job.get("params") or {}), "params": job.get("params") or {},
             # the run's train block (epochs, batch, schedule …): two runs with the same settings can train differently
             "train": settings_text(config.get("train") or {}),

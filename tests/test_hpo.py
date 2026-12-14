@@ -652,3 +652,120 @@ def test_report_leaves_search_runs_out(lab, tmp_path):  # noqa: F811
     finished, running = find_experiments(paths.work_root)
     names = [e.name for e in finished] + [r["name"] for r in running]
     assert "synthetic" in names and "x1_in_report" not in names
+
+
+def test_search_trains_on_the_records_data_conditions(lab, tmp_path):  # noqa: F811
+    """A record run started from the dashboard keeps its chosen input set as the experiment default (input set
+    "default" in the record). The study now builds on that run's experiment file: the current-setting trial uses the
+    same inputs and reproduces the record exactly (CPU), and the record row names the real input set."""
+
+    paths, split_path = lab
+    model = [{"name": "patchtst", "params": {**SMALL, "d_model": 8, "d_ff": 16, "stride_seconds": 2}}]
+    base = _config(tmp_path, split_path, seeds=[42], models=model)  # configs base: inputs all
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    dash = tmp_path / "dash.yaml"  # what build_config writes for one chosen input set
+    dash.write_text(yaml.safe_dump({**doc, "name": "synthetic__hp", "data": {**doc["data"], "inputs": "core"}}))
+    run_experiment(dash, paths, devices=["cpu"])
+    rows = hpo.reference_rows(paths.work_root, "synthetic", min_seeds=1)
+    assert rows.iloc[0]["inputs"] == "core" and rows.iloc[0]["input_set"] == "default"
+
+    study = _study(tmp_path, base, name="rec_inputs", trials=1, enqueue=[], seed=42, pruner={"kind": "none"},
+                   enqueue_from={"experiment": "synthetic", "min_seeds": 1},
+                   space={"d_model": [8, 16], "norm": ["batch", "layer"]})
+    spec = hpo.load_study(study)
+    source_doc, source = hpo.study_base_doc(spec, paths)
+    assert source.endswith("experiment.yaml") and source_doc["data"]["inputs"] == "core"
+    assert hpo.study_experiment(spec, paths=paths).inputs == "core"
+    assert hpo.study_experiment(spec).inputs == "all"  # without paths: the configs base, as before
+    hpo.run_study(study, paths, devices=["cpu"])
+    trial = hpo.open_study(spec, paths).get_trials()[0]
+    assert trial.user_attrs.get("role") == "reference"
+    assert trial.value == pytest.approx(float(rows.iloc[0]["mean"]), rel=1e-6)  # the record comes back exactly
+    data_source = json.loads((paths.work_root / "hpo" / "rec_inputs" / "data_source.json").read_text())
+    assert data_source["from_record"] and data_source["inputs"] == "core"
+    text = (paths.work_root / "reports" / "hpo_rec_inputs.txt").read_text(encoding="utf-8")
+    assert "[데이터 조건] 누적 기록의 지금 설정 run이 쓴 실험 파일 그대로: 입력 core" in text
+    tops = hpo.top_configs(spec, paths, k=1, seeds=[1])
+    assert tops[0]["data"]["inputs"] == "core"  # the confirmation retrains under the same conditions
+
+
+def test_queue_does_not_wait_forever_for_reports_or_summaries(tmp_path, monkeypatch):
+    """A report build or a result script that does not finish is stopped at its time limit and the worker goes on."""
+
+    import sys
+
+    assert launch._call([sys.executable, "-c", "import time; time.sleep(5)"], minutes=0.01) == "timeout"
+    assert launch._call([sys.executable, "-c", "pass"], minutes=1) == 0
+    slow, quick = tmp_path / "slow.py", tmp_path / "quick.py"
+    slow.write_text("import time\ntime.sleep(5)\n")
+    quick.write_text("print('ok')\n")
+    monkeypatch.setattr(launch, "RESULT_SCRIPT_TIMEOUT_MINUTES", 0.01)
+    status = launch.run_result_scripts(tmp_path / "work", scripts=(str(slow), str(quick)))
+    assert [s["returncode"] for s in status["scripts"]] == ["timeout", 0] and status["finished"]
+
+
+def test_a_study_that_beats_its_record_queues_its_confirmation(lab, tmp_path, monkeypatch):  # noqa: F811
+    paths, split_path = lab
+    base = _ledger_reference(tmp_path, split_path, paths)
+    real = hpo.record_run
+
+    def worse_record(spec, paths_, **kwargs):  # a record far behind what the search finds (synthetic data is easy)
+        row = real(spec, paths_, **kwargs)
+        return {**row, "mean": row["mean"] * 10, "sd": row["mean"] * 0.01} if row else row
+
+    monkeypatch.setattr(hpo, "record_run", worse_record)
+    monkeypatch.setattr(launch, "ensure_worker", lambda work_root: False)
+    other = launch.submit(paths.work_root, {"name": "waiting", "task": "forecast", "targets": ["VG11"],
+                                            "models": ["ridge"]}, gpus="cpu")  # already in line before the study ends
+    study = _study(tmp_path, base, name="beats", trials=3, enqueue=[], pruner={"kind": "none"},
+                   enqueue_from={"experiment": "synthetic", "min_seeds": 2},
+                   confirm={"k": 2, "seeds": [1], "min_gain_pct": 1.0},
+                   space={"train.lr": [0.01], "d_model": [8, 16]})
+    hpo.run_study(study, paths, devices=["cpu"])
+    decision = json.loads((paths.work_root / "hpo" / "beats" / "auto_confirm.json").read_text())
+    assert decision["queued"] and decision["gain_pct"] > decision["need_pct"], decision
+    order = [q["name"] for q in launch.run_order(launch.list_requests(paths.work_root))]
+    assert order[0].startswith("beats_top2") and order[-1] == "waiting"  # the confirmation runs next
+    assert "[자동 확정]" in (paths.work_root / "reports" / "hpo_beats.txt").read_text(encoding="utf-8")
+    spec = hpo.load_study(study)
+    assert hpo.auto_confirm(spec, paths)["ids"] == decision["ids"]  # run again: nothing queued twice
+    assert len(launch.list_requests(paths.work_root)) == len(order) and other["id"]
+
+    (paths.work_root / "hpo" / "beats" / "auto_confirm.json").unlink()
+    spec.confirm = {"min_gain_pct": 10_000}
+    assert not hpo.auto_confirm(spec, paths)["queued"]  # a gain below the bar is not retrained
+
+
+def test_cv_check_compares_current_and_best_fold_by_fold(lab, tmp_path, monkeypatch):  # noqa: F811
+    from ald_lab.report.lab import hpo_html
+    from ald_lab.server import Lab
+
+    paths, split_path = lab
+    base = _ledger_reference(tmp_path, split_path, paths)  # current setting, seeds 1 and 2
+    study = _study(tmp_path, base, name="cvc", trials=2, enqueue=[], pruner={"kind": "none"},
+                   enqueue_from={"experiment": "synthetic", "min_seeds": 2},
+                   space={"d_model": [8, 16], "window.context_seconds": [12, 16]})
+    hpo.run_study(study, paths, devices=["cpu"])
+    spec = hpo.load_study(study)
+    docs = hpo.cv_check_docs(spec, paths, seeds=[1])
+    assert [d["name"] for d in docs][:2] == ["cvc_cv1_cur", "cvc_cv1_best"] and len(docs) == 10
+    assert docs[0]["data"]["split"] == "split_v2_cv1" and docs[0]["study"] == "hpo_cv:cvc"
+    assert docs[0]["models"][0]["params"]["d_model"] == 8  # the record's setting
+    assert hpo.request_label({"name": "cvc_cv3_best"}) == ("교차검증 확인", "cvc")
+    monkeypatch.setattr(hpo, "study_files", lambda folder_=None: [study])
+    monkeypatch.setattr(launch, "ensure_worker", lambda work_root: False)
+    assert 'data-hpo-cv="cvc"' in hpo_html(paths, live=True)  # a finished study with a record offers the check
+    ids = Lab(paths, examples=False).hpo_cvcheck({"name": "cvc", "gpus": "cpu"})["ids"]
+    page = hpo_html(paths, live=True)
+    assert len(ids) == 10 and "교차검증 확인: 1번째로 대기" in page and 'data-hpo-cv="cvc"' not in page
+    for i in ids:  # the queued copies are not run here
+        launch.cancel(paths.work_root, i)
+    for doc in docs[:2]:  # fold 1 on the synthetic split (the real folds name real runs)
+        file = tmp_path / f"{doc['name']}.yaml"
+        file.write_text(yaml.safe_dump({**doc, "data": {**doc["data"], "split": str(split_path)}}), encoding="utf-8")
+        run_experiment(file, paths, devices=["cpu"])
+    found = hpo.cv_results(spec, paths)
+    assert found["folds"][0]["fold"] == "cv1" and found["folds"][0]["current"] and found["folds"][0]["best"]
+    assert found["verdict"].startswith("1/5")
+    hpo.report_study(spec, paths, importance=False)
+    assert "[교차검증 확인]" in (paths.work_root / "reports" / "hpo_cvc.txt").read_text(encoding="utf-8")

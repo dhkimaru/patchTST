@@ -79,10 +79,14 @@ CARDS = {
          ["그중 먼저 할 5개를 고름", "다변수 탐색 · 사전학습 등"], "확인", None),
     18: ("L", 1490, "solve", "18", "극한 탐색 0단계", "11-24 · 코드", "탐색 실행기 · 대시보드 패널", "탐색 19개",
          ["다변수 탐색 · 도중 중단 · 포화", "첫 trial = 지금 설정 (기준점)"], "채택", None),
-    19: ("M", 1490, "next", "19", "1단계 하이퍼파라미터", "11-24 ~ · 진행 중", "탐색 19개 × 150 trial", "2,850 trial",
-         ["미래값 4 · 가상 센서 15", "포화 → 상위 5개 seed 3개"], "계획", "지금"),
-    20: ("R", 1490, "next", "20", "2~4단계", "계획", "1단계 최고 설정을 고정하고", "공정 · 새 기법",
-         ["입력 신호 계열 · 데이터 처리 조건", "새 기법 5개 → 교차검증", "두께는 병행 (GP · TabPFN)"],
+    19: ("M", 1490, "solve", "19", "1단계 첫 탐색 4개", "11-24 ~ 12-05 · 150 trial씩", "NH3 사이클 전용 (seed 3개)",
+         "-26 %", ["공정 전체 · DCS · VG11은 기록 못 넘음", "첫 trial이 기록보다 14~43% 나쁨"], "일부 채택", None),
+    20: ("R", 1490, "problem", "20", "탐색과 기록의 조건 차이", "12-14 · 재현 확인", "기록 run 실험 파일로 다시 학습",
+         "기록 재현", ["탐색은 configs 기준 파일로 학습", "→ 기록 run의 실험 파일로 탐색"], "정정", None),
+    21: ("R", 1718, "next", "21", "1단계 계속 (조건 맞춤)", "12-14 ~ · 약 2.5일", "탐색 10개 + NH3 교차검증", "약 60시간",
+         ["DCS 다시 · 사이클 전용 5 · 전체 4", "기록을 넘으면 상위 5개 확정 자동"], "계획", "지금"),
+    22: ("M", 1718, "next", "22", "2~4단계", "계획", "1단계 최고 설정을 고정하고", "공정 · 새 기법",
+         ["입력 신호 계열 · 데이터 처리 조건", "새 기법 5개(원문 검토) → 교차검증", "두께는 병행 (GP · TabPFN)"],
          "계획", None),
 }
 VERDICT_COLOR = {"채택": "good", "채택 유지": "good", "일부 채택": "good", "유력": "good", "확인": "fact", "정정": "warn",
@@ -183,7 +187,7 @@ def figure(t):
 
     # header + hero number
     p.append(T(40, 46, "실험 로드맵", t, 26, "ink", 800))
-    p.append(T(40, 73, "가상 센서 오차의 원인 추적과 해결, 그리고 극한 탐색으로 · 1~654차, 11-24 기준", t, 13.5, "ink2"))
+    p.append(T(40, 73, "가상 센서 오차의 원인 추적과 해결, 그리고 극한 탐색으로 · 1~654차, 12-14 기준", t, 13.5, "ink2"))
     v1, v2 = "1.0~2.2배", "0.4~1.2배"
     w2 = tw(v2, 22, True); w1 = tw(v1, 22, True)
     x2 = 940 - w2; xa = x2 - 30; x1 = xa - 6 - w1
@@ -247,10 +251,12 @@ def figure(t):
     arrow(p, t, (rgt(16), y15), (lft(17) - GAP, y15), "r", "next")
     mid = (bot(16) + top(18)) / 2
     arrow(p, t, (cx(16), bot(16)), (cx(18), top(18) - GAP), "d", "solve", via=((cx(16), mid), (cx(18), mid)))
-    arrow(p, t, (cx(17), bot(17)), (cx(20), top(20) - GAP), "d", "next")
     y18 = my(18)
     arrow(p, t, (rgt(18), y18), (lft(19) - GAP, y18), "r", "next")
-    arrow(p, t, (rgt(19), y18), (lft(20) - GAP, y18), "r", "next")
+    arrow(p, t, (rgt(19), y18), (lft(20) - GAP, y18), "r", "problem")
+    arrow(p, t, (cx(20), bot(20)), (cx(21), top(21) - GAP), "d", "next")
+    y21 = my(21)
+    arrow(p, t, (lft(21), y21), (rgt(22) + GAP, y21), "l", "next")
 
     for k in CARDS:
         draw_card(p, t, k)
@@ -274,9 +280,10 @@ def figure(t):
     pill(p, t, g1, y15 - 27, "목표 재정렬", "problem")
     pill(p, t, g2, y15 - 27, "새 기법 → 원문", "next")
     pill(p, t, (cx(16) + cx(18)) / 2, mid, "기반부터 → 0단계", "solve")
-    pill(p, t, cx(17), mid, "먼저 할 5개 → 3단계", "next")
     pill(p, t, g1, y18 - 27, "완료 → 실행", "next")
-    pill(p, t, g2, y18 - 27, "포화 → 다음", "next")
+    pill(p, t, g2, y18 - 27, "기록과 비교 → 차이", "problem")
+    pill(p, t, cx(20), (bot(20) + top(21)) / 2, "조건 맞춤 → 계속", "next")
+    pill(p, t, g2, y21 - 27, "포화 → 다음", "next")
 
     # experiments that did not lead on
     fy = max(bot(k) for k in CARDS) + 36
@@ -297,7 +304,7 @@ def figure(t):
         p.append(T(40, ny + 18 * i, line, t, 11.5, "muted"))
     H = ny + 70
     title = ("실험 로드맵: 가상 센서의 검증 대비 시험 run 오차를 1.0~2.2배에서 0.4~1.2배로 줄이고, "
-             "하이퍼파라미터 · 공정 파라미터 극한 탐색으로 넘어가기까지 (1~654차, 11-24)")
+             "하이퍼파라미터 · 공정 파라미터 극한 탐색으로 넘어가기까지 (1~654차, 12-14)")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
             f'aria-label="{escape(title)}" font-family="{FONT}"><title>{escape(title)}</title>{"".join(p)}</svg>')
 

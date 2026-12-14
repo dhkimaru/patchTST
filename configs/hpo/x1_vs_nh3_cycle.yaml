@@ -119,3 +119,10 @@ enqueue_from:
 saturation:
   window: 50
   min_gain_pct: 1.0
+confirm:
+  k: 5
+  seeds:
+  - 42
+  - 43
+  - 44
+  min_gain_pct: 5.0
