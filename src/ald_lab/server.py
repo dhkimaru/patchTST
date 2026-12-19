@@ -1,9 +1,11 @@
-"""The lab server: the HTML report, live, with the 하이퍼파라미터 탐색 tab able to start experiments.
+"""The lab server: the HTML report, live, with the 실험 운영 screens able to start experiments.
 
 ``ald-lab-server`` (``scripts/lab.sh``) serves the same page ``ald-report`` writes, rebuilt in the background
-whenever an experiment finishes, plus a small JSON API the tab uses: plan a request (job count, time estimate,
-YAML), queue it, follow the queue, cancel, and start PatchTST-first steps 2 and 3. Training itself runs in the
-queue worker (:mod:`ald_lab.launch`), never in this process. Standard library only.
+whenever an experiment finishes, plus a small JSON API the screens use: the screens' live parts (``/api/ops``),
+plan a request (job count, time estimate, YAML), queue it with a 10 s undo window, reorder or take requests out,
+decide on a study (채택 · 보류 · 다시 확인), queue the proposals of an experiment-end report and leave notes for
+Claude (``/api/decisions`` returns them). Training itself runs in the queue worker (:mod:`ald_lab.launch`), never
+in this process. Standard library only.
 
 It listens on 127.0.0.1 by default (reach it through an SSH tunnel); ``ALD_LAB_HOST=0.0.0.0`` opens it to the
 network. Requests that change something need the ``X-Requested-With: ald-lab`` header, which a page from another
@@ -28,11 +30,13 @@ from urllib.parse import parse_qs, urlparse
 
 import yaml
 
-from . import launch
+from . import board, launch
 from .paths import LabPaths, resolve_paths
 
 REBUILD_CHECK_SECONDS = 15
 HPO_PAGE_SECONDS = 5.0  # the 극한 탐색 panel is computed at most once in this many seconds
+OPS_SECONDS = 5.0  # the 실험 운영 screens' live parts likewise
+RECHECK_SEEDS = (45, 46)  # 다시 확인: two more seeds on the same five folds
 REPORT_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(txt|log)$")  # result files under work/reports/, no folders
 REPORT_MAX_BYTES = 8_000_000
 TASK_NAMES = {"forecast": "미래값 예측", "virtual_sensor": "가상 센서", "thickness": "두께 예측"}
@@ -56,6 +60,8 @@ class Lab:
         self._building = False
         self._hpo_lock = threading.Lock()
         self._hpo_page: tuple[float, str] | None = None
+        self._ops_lock = threading.Lock()
+        self._ops: tuple[float, dict[str, Any]] | None = None
 
     # -- report ---------------------------------------------------------------------------------------------
     def signature(self) -> float:
@@ -64,7 +70,7 @@ class Lab:
                     ("packages", "*/package.json"), ("data_overview", "*.json")]
         times = [p.stat().st_mtime for sub, pattern in patterns for p in (root / sub).glob(pattern)]
         config = Path(launch.PROJECT_ROOT) / "configs"
-        times += [p.stat().st_mtime for p in config.glob("*/*.yaml")]
+        times += [p.stat().st_mtime for p in [*config.glob("*/*.yaml"), *(config / "plan" / "reports").glob("*.yaml")]]
         return max(times, default=0.0)
 
     def rebuild(self) -> None:
@@ -167,7 +173,7 @@ class Lab:
             "baselines": {"forecast": "현재값 유지", "virtual_sensor": "레시피 평균", "thickness": "학습 평균"},
             "train_fields": [{"key": p.key, "label": p.label, "default": p.default, "choices": [str(c) for c in p.choices]}
                              for p in launch.TRAIN_FIELDS],
-            "gpus": [g.strip() for g in os.environ.get("GPUS", "0,1,2,3").split(",") if g.strip()],
+            "gpus": meta_gpus(), "gpu_setting": self.gpus({}),
             "default_base": "g1_forecast_params" if "g1_forecast_params" in names else names[0],
             "run_enabled": launch_enabled(),
             "explore": {task: {"targets": list(targets)} for task, targets in REPRESENTATIVE.items()},
@@ -182,8 +188,7 @@ class Lab:
         if not jobs:
             raise launch.LaunchError("돌릴 작업이 없습니다")
         trained = [j for j in jobs if j["model"] in (form.get("models") or {})]
-        gpus = str(form.get("gpus") or "cpu")
-        devices = 1 if gpus == "cpu" else len(gpus.split(","))
+        devices = gpu_count(self.gpus(form))
         warnings = []
         busy = self.busy_runs()
         if busy:
@@ -212,18 +217,40 @@ class Lab:
 
     def submit(self, form: dict[str, Any]) -> dict[str, Any]:
         docs = launch.docs_from_form(form)
-        records = launch.submit_docs(self.paths.work_root, docs, gpus=str(form.get("gpus") or "cpu"),
+        records = launch.submit_docs(self.paths.work_root, docs, gpus=self.gpus(form),
                                      report=bool(form.get("report")), data_root=self.paths.data_root, source="dashboard",
-                                     smoke=bool(form.get("smoke")))
+                                     smoke=bool(form.get("smoke")), hold_seconds=self.hold(form))
         return {"ids": [r["id"] for r in records]}
 
+    @staticmethod
+    def yaml_docs(text: str) -> list[dict[str, Any]] | None:
+        """The experiments of a pasted YAML (``configs/experiments`` format, several separated by ``---``), or None
+        when the text is not YAML experiments (a markdown plan)."""
+
+        if text.lstrip().startswith(("#", "|")) and "\n|" in text:
+            return None
+        try:
+            docs = [d for d in yaml.safe_load_all(text) if d is not None]
+        except yaml.YAMLError:
+            return None
+        if not docs or not all(isinstance(d, dict) for d in docs):
+            return None
+        if not all(("models" in d and "targets" in d) or launch.is_study_doc(d) for d in docs):
+            return None
+        return docs
+
     def plan_file(self, form: dict[str, Any]) -> dict[str, Any]:
-        """Every request of a markdown plan (:mod:`ald_lab.planfile`), each planned like the form."""
+        """Every request of a markdown plan (:mod:`ald_lab.planfile`) or of experiment YAML, each planned like the
+        form."""
 
         from .planfile import read_plan
 
+        text = str(form.get("text") or "")
+        docs = self.yaml_docs(text)
+        if docs is not None:
+            return self.plan_yaml(docs)
         items = []
-        for item in read_plan(str(form.get("text") or ""), gpus=str(form.get("gpus") or "auto")):
+        for item in read_plan(text, gpus=self.gpus(form)):
             row = {"title": item["title"], "problems": item["problems"], "ignored": item["ignored"], "ok": False}
             if item["form"] is not None and not item["problems"]:
                 f = item["form"]
@@ -236,12 +263,45 @@ class Lab:
             items.append(row)
         return {"items": items, "jobs": sum(i.get("jobs", 0) for i in items if i["ok"])}
 
+    def plan_yaml(self, docs: list[dict[str, Any]]) -> dict[str, Any]:
+        from .ledger import estimate_parts
+
+        devices = gpu_count(self.gpus({}))
+        items = []
+        for doc in docs:
+            title = str(doc.get("name") or "이름 없음")
+            row = {"title": title, "problems": [], "ignored": [], "ok": False, "memo": str(doc.get("description") or ""),
+                   "base": "YAML", "targets": len(doc.get("targets") or []), "gpus": ""}
+            if launch.is_study_doc(doc):
+                row["problems"] = ["극한 탐색 설정은 '극한 탐색' 탭에서 넣습니다 (configs/hpo)"]
+            elif not doc.get("name") or not doc.get("task"):
+                row["problems"] = ["name과 task가 있어야 합니다"]
+            else:
+                try:
+                    jobs = [j.to_dict() for j in launch.plan_jobs(doc)]
+                    text, basis = estimate_parts(self.ledger(), jobs, doc["task"], devices)
+                    row.update(ok=True, jobs=len(jobs), estimate=text, estimate_basis=basis, warnings=[])
+                except launch.LaunchError as exc:
+                    row["problems"] = [str(exc)]
+            items.append(row)
+        return {"items": items, "jobs": sum(i.get("jobs", 0) for i in items if i["ok"]), "yaml": True}
+
     def submit_file(self, form: dict[str, Any]) -> dict[str, Any]:
-        """Queue every request of a markdown plan in the order written — none if any of them has a problem."""
+        """Queue every request of a markdown plan or of experiment YAML in the order written — none if any of them
+        has a problem."""
 
         from .planfile import read_plan
 
-        items = read_plan(str(form.get("text") or ""), gpus=str(form.get("gpus") or "auto"))
+        text = str(form.get("text") or "")
+        docs = self.yaml_docs(text)
+        if docs is not None:
+            bad = [i["title"] + ": " + " · ".join(i["problems"]) for i in self.plan_yaml(docs)["items"] if not i["ok"]]
+            if bad:
+                raise launch.LaunchError("문제가 있는 실험이 있어 대기열에 넣지 않았습니다: " + " / ".join(bad))
+            records = launch.submit_docs(self.paths.work_root, docs, gpus=self.gpus(form), report=True,
+                                         data_root=self.paths.data_root, source="dashboard", hold_seconds=self.hold(form))
+            return {"ids": [r["id"] for r in records], "requests": len(records)}
+        items = read_plan(text, gpus=self.gpus(form))
         if not items:
             raise launch.LaunchError("기준 실험 줄이 있는 실험을 찾지 못했습니다")
         bad = [f"{i['title']}: {' · '.join(i['problems'])}" for i in items if i["form"] is None or i["problems"]]
@@ -251,7 +311,7 @@ class Lab:
             launch.docs_from_form(item["form"])
         ids = []
         for item in items:
-            ids += self.submit(item["form"])["ids"]
+            ids += self.submit({**item["form"], "undo": form.get("undo")})["ids"]
         return {"ids": ids, "requests": len(items)}
 
     def stage(self, step: int, form: dict[str, Any]) -> dict[str, Any]:
@@ -276,17 +336,16 @@ class Lab:
             if doc is None:
                 raise launch.LaunchError("대안이 필요한 대상이 없습니다")
             docs = [doc]
-        records = launch.submit_docs(self.paths.work_root, docs, gpus=str(form.get("gpus") or "auto"),
+        records = launch.submit_docs(self.paths.work_root, docs, gpus=self.gpus(form),
                                      report=bool(form.get("report", True)), data_root=self.paths.data_root,
-                                     source="dashboard")
+                                     source="dashboard", hold_seconds=self.hold(form))
         return {"ids": [r["id"] for r in records]}
-
 
     # -- 극한 탐색 (ald-hpo studies) ---------------------------------------------------------------------------
     def hpo_submit(self, form: dict[str, Any]) -> dict[str, Any]:
         records = launch.submit_studies(self.paths.work_root, [str(n) for n in form.get("names") or []],
-                                        gpus=str(form.get("gpus") or "auto"), report=bool(form.get("report", True)),
-                                        data_root=self.paths.data_root, source="dashboard")
+                                        gpus=self.gpus(form), report=bool(form.get("report", True)),
+                                        data_root=self.paths.data_root, source="dashboard", hold_seconds=self.hold(form))
         return {"ids": [r["id"] for r in records]}
 
     def hpo_reference(self) -> dict[str, Any]:
@@ -319,10 +378,10 @@ class Lab:
         if name not in files:
             raise launch.LaunchError(f"탐색 설정이 없습니다: {name}")
         seeds = [int(x) for x in str(form.get("seeds") or "42,43,44").replace(";", ",").split(",") if x.strip()]
-        gpus = str(form.get("gpus") or "auto")
+        gpus = self.gpus(form)
         docs = hpo.top_configs(files[name], self.paths, k=int(form.get("k") or 5), seeds=seeds)
         records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=True,
-                                     data_root=self.paths.data_root, source="dashboard")
+                                     data_root=self.paths.data_root, source="dashboard", hold_seconds=self.hold(form))
         per_job = hpo.full_trial_minutes(hpo.load_study(files[name]), self.paths)
         for doc, record in zip(docs, records):  # so the queue can show when what follows will start
             if per_job:
@@ -331,50 +390,80 @@ class Lab:
                                       estimate_minutes=round(per_job * -(-jobs // hpo._workers(gpus)), 2))
         return {"ids": [r["id"] for r in records]}
 
-    def hpo_cvcheck(self, form: dict[str, Any]) -> dict[str, Any]:
-        """Queue the cross-validation check of a finished study: the current and the best setting on 5 folds."""
+    def cv_active(self) -> set[str]:
+        """Studies whose cross-validation check is waiting or running in the queue."""
 
         from . import hpo
 
-        name = str(form.get("name") or "")
+        out = set()
+        for q in launch.list_requests(self.paths.work_root):
+            if q.get("status") in ("queued", "running"):
+                kind, study = hpo.request_label(q)
+                if kind == "교차검증 확인" and study:
+                    out.add(study)
+        return out
+
+    def cv_queue(self, names: list[str], gpus: str, *, seeds: list[int] | None = None,
+                 hold: float = 0) -> dict[str, Any]:
+        """Queue the cross-validation checks of the named studies: the current and the best setting on 5 folds each
+        (10 requests a study). The record is collected once for all of them, so even eleven studies take seconds.
+        A study whose check already waits or runs is skipped (``seeds`` given: a re-check with more seeds is
+        allowed); one that cannot build its check is skipped with the reason."""
+
+        from . import hpo
+
         files = {p.stem: p for p in hpo.study_files()}
-        if name not in files:
-            raise launch.LaunchError(f"탐색 설정이 없습니다: {name}")
-        spec = hpo.load_study(files[name])
-        try:
-            docs = hpo.cv_check_docs(spec, self.paths)
-            row = hpo.record_run(spec, self.paths) or {}
-        except hpo.StudyError as exc:
-            raise launch.LaunchError(str(exc)) from exc
-        gpus = str(form.get("gpus") or "auto")
-        records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=False,
-                                     data_root=self.paths.data_root, source="dashboard")
-        fit = row.get("fit_minutes")
-        for doc, record in zip(docs, records):  # seeds train side by side; about one record training each
-            if fit is not None and math.isfinite(float(fit)):
-                launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
-                                      estimate_minutes=round(float(fit) * -(-len(doc["seeds"]) // hpo._workers(gpus)), 2))
-        return {"ids": [r["id"] for r in records]}
+        unknown = [n for n in names if n not in files]
+        if unknown:
+            raise launch.LaunchError("탐색 설정이 없습니다: " + ", ".join(unknown))
+        active = self.cv_active()
+        ledger = self.ledger()
+        built, skipped = [], []
+        for name in names:
+            if name in active:
+                skipped.append(f"{name}: 교차검증이 이미 대기열에 있습니다")
+                continue
+            spec = hpo.load_study(files[name])
+            try:
+                docs = hpo.cv_check_docs(spec, self.paths, seeds=seeds, ledger=ledger)
+            except hpo.StudyError as exc:
+                skipped.append(str(exc))
+                continue
+            built.append((name, docs, hpo.record_run(spec, self.paths, ledger=ledger) or {}))
+        if not built:
+            raise launch.LaunchError("넣을 교차검증이 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
+        records = launch.submit_docs(self.paths.work_root, [d for _, docs, _ in built for d in docs], gpus=gpus,
+                                     report=False, data_root=self.paths.data_root, source="dashboard",
+                                     hold_seconds=hold)
+        place = 0
+        for _, docs, row in built:  # seeds train side by side; about one record training each
+            fit = row.get("fit_minutes")
+            for doc in docs:
+                record = records[place]
+                place += 1
+                if fit is not None and math.isfinite(float(fit)):
+                    launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
+                                          estimate_minutes=round(float(fit) * -(-len(doc["seeds"]) // hpo._workers(gpus)), 2))
+        return {"ids": [r["id"] for r in records], "studies": [n for n, _, _ in built], "skipped": skipped}
+
+    def hpo_cvcheck(self, form: dict[str, Any]) -> dict[str, Any]:
+        """Queue the cross-validation check of one finished study: the current and the best setting on 5 folds."""
+
+        seeds = [int(x) for x in str(form.get("seeds") or "").replace(";", ",").split(",") if x.strip()] or None
+        out = self.cv_queue([str(form.get("name") or "")], self.gpus(form), seeds=seeds, hold=self.hold(form))
+        if out["skipped"] and not out["ids"]:
+            raise launch.LaunchError(out["skipped"][0])
+        return out
 
     def hpo_cvcheck_all(self, form: dict[str, Any]) -> dict[str, Any]:
-        """Queue the cross-validation check of every study with a confirmed gain and no check yet, in one go: the
-        documents of all of them are built first, so a study without a record stops the whole request."""
+        """Queue the cross-validation check of every study with a confirmed gain and no check yet, in one go."""
 
         from . import hpo
 
         names = hpo.cv_candidates(hpo.studies_status(self.paths)["rows"])
         if not names:
             raise launch.LaunchError("교차검증할 확정 개선이 없습니다 (상위 5개 확정이 기록을 넘은 탐색이 없거나 이미 넣었습니다)")
-        files = {p.stem: p for p in hpo.study_files()}
-        for name in names:  # every study can build its check before any is queued
-            try:
-                hpo.cv_check_docs(hpo.load_study(files[name]), self.paths)
-            except hpo.StudyError as exc:
-                raise launch.LaunchError(f"{name}: {exc}") from exc
-        ids = []
-        for name in names:
-            ids += self.hpo_cvcheck({"name": name, "gpus": form.get("gpus") or "auto"})["ids"]
-        return {"ids": ids, "studies": names}
+        return self.cv_queue(names, self.gpus(form), hold=self.hold(form))
 
     def queue_next(self, form: dict[str, Any]) -> dict[str, Any]:
         return {"priority": launch.move_to_front(self.paths.work_root, str(form.get("id") or ""))}
@@ -393,9 +482,10 @@ class Lab:
             return page
 
     def hpo_changed(self) -> None:
-        """Forget the cached panel after a button changed the queue, so the next poll shows it."""
+        """Forget the cached panels after a button changed the queue, so the next poll shows it."""
 
         self._hpo_page = None
+        self._ops = None
 
     def hpo_refcheck(self, form: dict[str, Any]) -> dict[str, Any]:
         """Queue the reproduction experiment of a study's current setting (record seeds + the study's seed)."""
@@ -411,9 +501,9 @@ class Lab:
             doc, record = hpo.refcheck_doc(spec, self.paths)
         except hpo.StudyError as exc:
             raise launch.LaunchError(str(exc)) from exc
-        gpus = str(form.get("gpus") or "auto")
+        gpus = self.gpus(form)
         records = launch.submit_docs(self.paths.work_root, [doc], gpus=gpus, report=True,
-                                     data_root=self.paths.data_root, source="dashboard")
+                                     data_root=self.paths.data_root, source="dashboard", hold_seconds=self.hold(form))
         if record.get("fit_minutes"):  # seeds train side by side, one per GPU
             launch.update_request(launch.queue_dir(self.paths.work_root) / records[0]["id"],
                                   estimate_minutes=round(record["fit_minutes"] * -(-len(doc["seeds"]) // hpo._workers(gpus)), 1))
@@ -430,6 +520,153 @@ class Lab:
         if name not in files:
             raise launch.LaunchError(f"탐색 설정이 없습니다: {name}")
         return {"queued": hpo.enqueue_reference(hpo.load_study(files[name]), self.paths)}
+
+
+    # -- 실험 운영 screens (report/ops.py) ------------------------------------------------------------------------
+    def gpus(self, form: dict[str, Any]) -> str:
+        """The GPUs a new request uses: the form's, else the page-wide setting (top bar), else auto."""
+
+        value = str(form.get("gpus") or "").strip()
+        if value:
+            return board.check_gpus(value)
+        return str(board.read_settings(self.paths.work_root).get("gpus") or "auto")
+
+    @staticmethod
+    def hold(form: dict[str, Any]) -> float:
+        """How long a request queued from the page waits so that 되돌리기 can take it back (``undo`` set)."""
+
+        return float(launch.HOLD_SECONDS) if form.get("undo") else 0.0
+
+    def ops(self, max_age: float = OPS_SECONDS) -> dict[str, Any]:
+        """The screens' live parts, computed by one request at a time and shared for a few seconds."""
+
+        from .report import ops
+
+        with self._ops_lock:
+            if self._ops and time.time() - self._ops[0] < max_age:
+                return self._ops[1]
+            doc = ops.payload(ops.gather(self.paths, ledger=self.ledger()), live=launch_enabled())
+            self._ops = (time.time(), doc)
+            return doc
+
+    def decisions(self) -> dict[str, Any]:
+        """What was decided and noted on the page, for the next conversation (read-only)."""
+
+        log = board.decision_log(self.paths.work_root)
+        confirmed = board.confirmed_reports(log)
+        return {"log": log, "current": board.current_decisions(log), "notes": board.notes(log),
+                "reports": [{"id": r["id"], "title": r["title"], "confirmed": confirmed.get(r["id"])}
+                            for r in board.load_reports()],
+                "past": board.past_decisions(), "settings": board.read_settings(self.paths.work_root)}
+
+    def settings(self, form: dict[str, Any]) -> dict[str, Any]:
+        return board.write_settings(self.paths.work_root, gpus=form.get("gpus"))
+
+    def decide(self, form: dict[str, Any]) -> dict[str, Any]:
+        """채택 · 보류 · 다시 확인 (two more seeds on the same folds) of a study, or ``withdraw`` (되돌리기) of the
+        latest decision on a target."""
+
+        from . import hpo
+
+        kind, target = str(form.get("kind") or ""), str(form.get("target") or "")
+        if kind == "withdraw":
+            return {"entry": board.add_decision(self.paths.work_root, "withdraw", target)}
+        if kind not in board.STUDY_DECISIONS:
+            raise launch.LaunchError(f"알 수 없는 결정입니다: {kind}")
+        if target not in {p.stem for p in hpo.study_files()}:
+            raise launch.LaunchError(f"탐색 설정이 없습니다: {target}")
+        ids: list[str] = []
+        if kind == "recheck":
+            ids = self.cv_queue([target], self.gpus(form), seeds=list(RECHECK_SEEDS), hold=self.hold(form))["ids"]
+        entry = board.add_decision(self.paths.work_root, kind, target, text=str(form.get("text") or ""),
+                                   requests=len(ids) or None, ids=ids)
+        return {"ids": ids, "entry": entry}
+
+    def note(self, form: dict[str, Any]) -> dict[str, Any]:
+        return {"entry": board.add_decision(self.paths.work_root, "note", str(form.get("target") or ""),
+                                            text=str(form.get("text") or ""))}
+
+    def experiment_doc(self, name: str) -> dict[str, Any]:
+        path = Path(launch.EXPERIMENTS_DIR) / f"{name}.yaml"
+        if not re.match(r"^[A-Za-z0-9_.-]+$", name) or not path.is_file():
+            raise launch.LaunchError(f"실험 설정이 없습니다: {name}")
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or launch.is_study_doc(doc):
+            raise launch.LaunchError(f"실험 설정이 아닙니다: {name}")
+        return doc
+
+    def proposals_queue(self, form: dict[str, Any]) -> dict[str, Any]:
+        """Queue the checked proposals of an experiment-end report (``configs/plan/reports/``) and keep the report
+        as confirmed, with the memo. Nothing checked: only the confirmation is kept (읽었음)."""
+
+        from . import hpo
+
+        rid = str(form.get("report") or "")
+        report = next((r for r in board.load_reports() if r["id"] == rid), None)
+        if report is None:
+            raise launch.LaunchError(f"보고서가 없습니다: {rid}")
+        by_id = {p["id"]: p for p in report["proposals"]}
+        wanted = [str(i) for i in form.get("ids") or []]
+        unknown = [i for i in wanted if i not in by_id]
+        if unknown:
+            raise launch.LaunchError("보고서에 없는 제안입니다: " + ", ".join(unknown))
+        gpus, hold = self.gpus(form), self.hold(form)
+        ids: list[str] = []
+        done, skipped = [], []
+        if wanted:
+            log = board.decision_log(self.paths.work_root)
+            requests = [q for q in launch.list_requests(self.paths.work_root, include_hidden=True) if not q.get("undone")]
+            views = board.study_views(hpo.studies_status(self.paths)["rows"], requests, board.current_decisions(log))
+            ctx = board.proposal_context(views, requests, log)
+        for pid in wanted:
+            p = by_id[pid]
+            state = board.proposal_state(p, ctx)
+            if not state["ok"]:
+                skipped.append(f"{p['title']}: {state['status'] or '지금 넣을 수 없음'}")
+                continue
+            kind = p["action"]["kind"]
+            try:
+                if kind == "cv_check":
+                    out = self.cv_queue(state["names"], gpus, hold=hold)
+                    new, skipped = out["ids"], skipped + out["skipped"]
+                elif kind == "studies":
+                    new = [r["id"] for r in launch.submit_studies(
+                        self.paths.work_root, state["names"], gpus=gpus, report=False, data_root=self.paths.data_root,
+                        source="dashboard", hold_seconds=hold)]
+                elif kind == "top":
+                    new = [i for n in state["names"] for i in self.hpo_top(
+                        {"name": n, "k": 5, "seeds": "42,43,44", "gpus": gpus, "undo": form.get("undo")})["ids"]]
+                else:
+                    docs = [self.experiment_doc(n) for n in state["names"]]
+                    new = [r["id"] for r in launch.submit_docs(
+                        self.paths.work_root, docs, gpus=gpus, report=True, data_root=self.paths.data_root,
+                        source="dashboard", hold_seconds=hold)]
+            except (launch.LaunchError, hpo.StudyError, ValueError) as exc:
+                skipped.append(f"{p['title']}: {exc}")
+                continue
+            ids += new
+            done.append({"id": pid, "title": p["title"], "requests": len(new)})
+        if wanted and not done:
+            raise launch.LaunchError("넣지 못했습니다: " + " / ".join(skipped))
+        entry = board.add_decision(self.paths.work_root, "report", f"report:{rid}", text=str(form.get("memo") or ""),
+                                   proposals=[d["id"] for d in done], requests=len(ids) or None, ids=ids)
+        return {"ids": ids, "done": done, "skipped": skipped, "entry": entry}
+
+    def ids(self, form: dict[str, Any]) -> list[str]:
+        values = form.get("ids") or []
+        if not isinstance(values, list) or not values:
+            raise launch.LaunchError("요청을 하나 이상 고르세요")
+        return [str(v) for v in values]
+
+
+def meta_gpus() -> list[str]:
+    return [g.strip() for g in os.environ.get("GPUS", "0,1,2,3").split(",") if g.strip()]
+
+
+def gpu_count(gpus: str) -> int:
+    """GPUs a request may use: 'auto' is every GPU of the server, 'cpu' counts as one device."""
+
+    return 1 if gpus == "cpu" else len(meta_gpus()) if gpus == "auto" else len(gpus.split(","))
 
 
 def launch_enabled() -> bool:
@@ -470,6 +707,11 @@ def make_handler(lab: Lab) -> type[BaseHTTPRequestHandler]:
 
                     self._json({"built_at": lab.built_at, "error": lab.build_error, "code": _git_commit(),
                                 "worker": launch.worker_running(lab.paths.work_root)})
+                elif url.path == "/api/ops":
+                    self._json(lab.ops())
+                elif url.path in ("/api/decisions", "/api/settings"):
+                    doc = lab.decisions()
+                    self._json(doc if url.path == "/api/decisions" else doc["settings"])
                 elif url.path == "/api/fragment/queue":
                     from .report.lab import queue_html
 
@@ -547,6 +789,27 @@ def make_handler(lab: Lab) -> type[BaseHTTPRequestHandler]:
                     self._json(lab.hpo_cvcheck_all(form))
                 elif url.path == "/api/queue/next":
                     self._json(lab.queue_next(form))
+                elif url.path == "/api/settings":
+                    self._json(lab.settings(form))
+                elif url.path == "/api/decide":
+                    self._json(lab.decide(form))
+                elif url.path == "/api/note":
+                    self._json(lab.note(form))
+                elif url.path == "/api/proposals/queue":
+                    self._json(lab.proposals_queue(form))
+                elif url.path == "/api/undo":
+                    self._json(launch.undo(lab.paths.work_root, lab.ids(form)))
+                elif url.path == "/api/queue/front":
+                    self._json({"previous": launch.move_group_to_front(lab.paths.work_root, lab.ids(form))})
+                elif url.path == "/api/queue/priorities":
+                    priorities = form.get("priorities") or {}
+                    if not isinstance(priorities, dict):
+                        raise launch.LaunchError("순서 정보를 읽지 못했습니다")
+                    self._json({"changed": launch.set_priorities(lab.paths.work_root, priorities)})
+                elif url.path == "/api/queue/remove":
+                    self._json({"ids": launch.remove(lab.paths.work_root, lab.ids(form))})
+                elif url.path == "/api/queue/restore":
+                    self._json({"ids": launch.restore(lab.paths.work_root, lab.ids(form))})
                 elif url.path == "/api/rebuild":
                     threading.Thread(target=lab.rebuild, daemon=True).start()
                     self._json({"status": "rebuilding"})

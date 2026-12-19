@@ -1,0 +1,693 @@
+"""운영 보드: what the 실험 운영 screens show and keep.
+
+The report's operation screens (:mod:`ald_lab.report.ops`) read everything through here:
+
+- the page-wide setting for new requests (``work/lab/settings.json``: which GPUs),
+- decisions and memos made on the page (``work/lab/decisions.jsonl``): adoptions, holds, re-checks, confirmed
+  experiment-end reports and notes for Claude; the lab server returns them at ``GET /api/decisions`` so the next
+  conversation starts from them,
+- Claude's experiment-end reports with their proposals (``configs/plan/reports/*.yaml``): each proposal knows how to
+  queue itself and whether it already is,
+- one outcome per study (확정, 판단 불가, 개선 없음, …), each study's schedule from the queue requests, the 0.5 s
+  pair estimate per signal, the cross-validation grid and the forecasting progress line.
+
+Aggregates only; nothing here trains or imports torch.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from .paths import PROJECT_ROOT
+
+REPORTS_DIR = PROJECT_ROOT / "configs" / "plan" / "reports"
+PAST_DECISIONS = PROJECT_ROOT / "configs" / "plan" / "decisions.yaml"
+PROGRESS_FILE = PROJECT_ROOT / "configs" / "plan" / "progress.yaml"
+DECISIONS = {"adopt": "채택", "hold": "보류", "recheck": "다시 확인", "report": "보고 확인", "note": "의견",
+             "withdraw": "되돌림"}
+STUDY_DECISIONS = ("adopt", "hold", "recheck")
+ACTIONS = ("cv_check", "studies", "experiments", "top")
+CV_REQUESTS = 10  # one study's check: 5 folds × (current, best)
+GPU_TEXT = re.compile(r"^(cpu|auto|\d+(,\d+)*)$")
+SHORT_NAMES = {"MFCMon_NH3": "NH3", "MFCMon_DCS": "DCS", "ValveAct_29": "밸브 29", "MFCMon_P.POS": "P.POS",
+               "MFCMon_L.POS": "L.POS", "APCValveMon": "APC", "VG11": "VG11", "AUXMon_R.PWR": "R.PWR",
+               "TempAct_C": "온도 C"}
+KIND_WORDS = {"cycle": "사이클 전용", "full05": "공정 전체", "full1": "1초", "forecast": "미래값"}
+KIND_GROUPS = (("cycle", "가상 센서 · 0.5초 사이클 전용", "사이클 안 MAE"),
+               ("full05", "가상 센서 · 0.5초 공정 전체", "사이클 밖 MAE"),
+               ("full1", "가상 센서 · 1초", "검증 MAE"),
+               ("forecast", "미래값 예측", "검증 MAE"))
+ROLES = {"극한 탐색": "search", "상위 5개 확정": "confirm", "교차검증 확인": "cv", "재현 확인": "refcheck"}
+
+
+# ----------------------------------------------------------------------------- files under work/lab/
+
+def lab_dir(work_root: Path) -> Path:
+    return Path(work_root) / "lab"
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _write_json(path: Path, doc: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def check_gpus(text: Any) -> str:
+    value = str(text or "").replace(" ", "")
+    if not GPU_TEXT.match(value):
+        raise ValueError(f"GPU 설정을 읽지 못했습니다: {text}")
+    return value
+
+
+def read_settings(work_root: Path) -> dict[str, Any]:
+    path = lab_dir(work_root) / "settings.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except ValueError:
+        return {}
+
+
+def write_settings(work_root: Path, **fields: Any) -> dict[str, Any]:
+    """Change the page-wide settings (``gpus``: the GPUs every new request uses)."""
+
+    doc = read_settings(work_root)
+    if "gpus" in fields:
+        doc["gpus"] = check_gpus(fields["gpus"])
+    doc["updated"] = _now().isoformat(timespec="seconds")
+    _write_json(lab_dir(work_root) / "settings.json", doc)
+    return doc
+
+
+def add_decision(work_root: Path, kind: str, target: str, *, text: str = "", **extra: Any) -> dict[str, Any]:
+    """Keep one decision or note made on the page (appended; the latest per study counts)."""
+
+    if kind not in DECISIONS:
+        raise ValueError(f"알 수 없는 결정입니다: {kind}")
+    text = str(text or "").strip()[:4000]
+    if kind == "note" and not text:
+        raise ValueError("남길 의견을 적어 주세요")
+    entry = {"time": _now().isoformat(timespec="seconds"), "kind": kind, "target": str(target or "")[:160], "text": text}
+    entry.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
+    path = lab_dir(work_root) / "decisions.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    return entry
+
+
+def decision_log(work_root: Path) -> list[dict[str, Any]]:
+    """Every decision and note, oldest first (a damaged line is skipped)."""
+
+    path = lab_dir(work_root) / "decisions.jsonl"
+    out = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                doc = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(doc, dict) and doc.get("kind") in DECISIONS:
+                out.append(doc)
+    return out
+
+
+def live_entries(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The log without what was taken back: a ``withdraw`` (되돌리기 right after a decision or a confirmed report)
+    removes the latest decision or report entry on its target, and the withdraw itself is not listed."""
+
+    gone: set[int] = set()
+    stacks: dict[str, list[int]] = {}
+    for i, entry in enumerate(log):
+        target = str(entry.get("target") or "")
+        if entry["kind"] in STUDY_DECISIONS or entry["kind"] == "report":
+            stacks.setdefault(target, []).append(i)
+        elif entry["kind"] == "withdraw":
+            gone.add(i)
+            if stacks.get(target):
+                gone.add(stacks[target].pop())
+    return [e for i, e in enumerate(log) if i not in gone]
+
+
+def current_decisions(log: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The latest adoption, hold or re-check per study (taken-back ones skipped)."""
+
+    return {e["target"]: e for e in live_entries(log) if e["kind"] in STUDY_DECISIONS}
+
+
+def confirmed_reports(log: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Experiment-end reports confirmed on the page (제안대로 넣기 or 읽었음): report id → the entry."""
+
+    return {str(e["target"])[len("report:"):]: e for e in live_entries(log)
+            if e["kind"] == "report" and str(e.get("target") or "").startswith("report:")}
+
+
+def notes(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Notes for Claude and the memos that came with decisions, newest first."""
+
+    return [e for e in reversed(live_entries(log)) if e.get("text")]
+
+
+def past_decisions(path: Path | None = None) -> list[dict[str, Any]]:
+    """Decisions made in conversation before the page could keep them (``configs/plan/decisions.yaml``)."""
+
+    path = path or PAST_DECISIONS
+    try:
+        items = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else []
+    except yaml.YAMLError:
+        return []
+    return [{"date": str(i.get("date")), "text": str(i.get("text"))} for i in items or [] if isinstance(i, dict)]
+
+
+# ----------------------------------------------------------------------------- experiment-end reports
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def load_report(path: Path) -> dict[str, Any]:
+    """One experiment-end report. Problems are listed on the report instead of stopping the page."""
+
+    problems: list[str] = []
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        return {"id": path.stem, "date": "", "title": path.stem, "sections": [], "proposals": [], "opinions": {},
+                "problems": [f"파일을 읽지 못했습니다: {exc}"]}
+    if not isinstance(doc, dict):
+        doc, problems = {}, ["보고서 형식이 아닙니다"]
+    proposals = []
+    for i, p in enumerate(_as_list(doc.get("proposals"))):
+        if not isinstance(p, dict) or not p.get("title"):
+            problems.append(f"제안 {i + 1}: 제목이 없습니다")
+            continue
+        action = p.get("action") or {}
+        if action and action.get("kind") not in ACTIONS:
+            problems.append(f"제안 {p['title']}: 알 수 없는 실행 방식 {action.get('kind')}")
+            action = {}
+        proposals.append({"id": str(p.get("id") or f"p{i + 1}"), "title": str(p["title"]), "why": str(p.get("why") or ""),
+                          "short": str(p.get("short") or p["title"]), "action": action, "after": p.get("after"),
+                          "hours": p.get("hours"), "status": p.get("status"), "checked": bool(p.get("checked", True))})
+    sections = []
+    for sec in _as_list(doc.get("sections")):
+        if isinstance(sec, dict):
+            sections.append({"heading": str(sec.get("heading") or ""), "text": _as_list(sec.get("text")),
+                             "bullets": _as_list(sec.get("bullets")), "chart": sec.get("chart")})
+    opinions = {str(k): _as_list(v) for k, v in (doc.get("opinions") or {}).items()}
+    return {"id": str(doc.get("id") or path.stem), "date": str(doc.get("date") or ""), "title": str(doc.get("title") or path.stem),
+            "scope": str(doc.get("scope") or ""), "author": str(doc.get("author") or "Claude"), "sections": sections,
+            "proposals": proposals, "opinions": opinions, "problems": problems, "file": path.name}
+
+
+def load_reports(folder: Path | None = None) -> list[dict[str, Any]]:
+    """Every report, newest first (file names start with the date)."""
+
+    folder = folder or REPORTS_DIR
+    files = sorted(folder.glob("*.yaml"), reverse=True) if folder.is_dir() else []
+    return [load_report(p) for p in files]
+
+
+# ----------------------------------------------------------------------------- studies: names and outcomes
+
+def short_target(target: str) -> str:
+    if target in SHORT_NAMES:
+        return SHORT_NAMES[target]
+    for prefix, word in (("TempAct_", "온도 "), ("ValveAct_", "밸브 ")):
+        if target.startswith(prefix):
+            return word + target[len(prefix):]
+    for prefix in ("MFCMon_", "AUXMon_"):
+        if target.startswith(prefix):
+            return target[len(prefix):]
+    return target
+
+
+def study_kind(row: dict[str, Any]) -> str:
+    if row.get("task") == "forecast":
+        return "forecast"
+    base = str(row.get("base") or "")
+    if "cycleonly" in base:
+        return "cycle"
+    return "full05" if "res05" in base else "full1"
+
+
+def _t(value: Any) -> datetime | None:
+    """A naive local time from an ISO string (aware or not) or a datetime."""
+
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
+
+
+def study_requests(requests: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Per study its queue requests (search, confirmation, check, reproduction), skipping ones taken back."""
+
+    from .hpo import request_label
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for q in requests:
+        if q.get("undone"):
+            continue
+        kind, study = request_label(q)
+        if study and kind in ROLES:
+            out.setdefault(study, []).append({**q, "role": ROLES[kind]})
+    return out
+
+
+def superseded(rows: list[dict[str, Any]], requests: list[dict[str, Any]]) -> dict[str, str]:
+    """Studies replaced by a later search of the same target, base and objective (e.g. ``x1r_`` re-searches):
+    old name → new name. Only a study that has been queued replaces another; a study that ran without a queue request
+    (before the queue kept them, or from the terminal) counts as the earlier one."""
+
+    by_study = study_requests(requests)
+    first: dict[str, datetime] = {}
+    for name, items in by_study.items():
+        times = [t for t in (_t(q.get("created")) for q in items if q["role"] == "search") if t]
+        if times:
+            first[name] = min(times)
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for row in rows:
+        if "target" in row:
+            groups.setdefault((row["target"], str(row.get("base")), str(row.get("objective")), str(row.get("model"))),
+                              []).append(row["name"])
+    ran = {row["name"] for row in rows if row.get("finished") or row.get("state") in ("done", "partial")}
+    out = {}
+    for names in groups.values():
+        started = sorted((first[n], n) for n in names if n in first)
+        if not started:
+            continue
+        newest = started[-1][1]
+        older = [n for _, n in started[:-1]] + [n for n in names if n not in first and n in ran]  # no request: earlier
+        out.update({n: newest for n in older})
+    return out
+
+
+def study_title(row: dict[str, Any], replaces: bool = False) -> str:
+    return f"{short_target(row.get('target', ''))} {KIND_WORDS[study_kind(row)]}" + (" (다시)" if replaces else "")
+
+
+def _pct(new: Any, old: Any) -> float | None:
+    try:
+        new, old = float(new), float(old)
+    except (TypeError, ValueError):
+        return None
+    return (new / old - 1) * 100 if old and math.isfinite(new) and math.isfinite(old) else None
+
+
+def cv_summary(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Folds finished, folds where the new setting wins and the mean change, once all 5 folds are in."""
+
+    folds = [f for f in (row.get("cv") or {}).get("folds") or [] if f.get("change_pct") is not None]
+    if not folds:
+        return None
+    wins = sum(1 for f in folds if f["change_pct"] < 0)
+    mean = float(np.mean([f["change_pct"] for f in folds]))
+    return {"done": len(folds), "wins": wins, "mean": mean, "adopt": len(folds) >= 5 and wins >= 4 and mean < 0}
+
+
+def outcome(row: dict[str, Any], *, decision: dict[str, Any] | None = None, replaced_by: str | None = None) -> dict[str, Any]:
+    """One label per study for the charts: ``cls`` (good · warn · none · run · wait · new · dim · bad) and ``text``.
+
+    The order of evidence: a decision made on the page, then cross-validation, then the top-5 confirmation (seed
+    mean), then the automatic confirmation decision (the best trial against the record and its seed spread)."""
+
+    if "target" not in row:
+        return {"cls": "bad", "text": "설정 파일 오류", "change": None}
+    record = (row.get("record") or {}).get("mean")
+    change = _pct((row.get("top") or {}).get("mean"), record)
+    state = row.get("state")
+    if replaced_by:
+        return {"cls": "dim", "text": "다시 탐색으로 바뀜", "change": change}
+    if decision and decision.get("kind") == "adopt":
+        return {"cls": "good", "text": "채택" + (f" {change:+.1f}%" if change is not None else ""), "change": change}
+    if decision and decision.get("kind") == "hold":
+        return {"cls": "none", "text": "보류 · 지금 설정 유지", "change": change}
+    if decision and decision.get("kind") == "recheck":
+        follow = [i for i in row.get("followups") or [] if i.get("kind") == "교차검증 확인"]
+        if follow:
+            running = any(i.get("status") == "running" for i in follow)
+            return {"cls": "run" if running else "wait", "text": "다시 확인 " + ("진행 중" if running else "대기"),
+                    "change": change}
+    if state == "running":
+        return {"cls": "run", "text": f"진행 중 {row.get('finished', 0)} / {row.get('budget', 0)}", "change": None}
+    if state == "queued":
+        return {"cls": "wait", "text": "대기", "change": None}
+    if state == "new":
+        return {"cls": "new", "text": "아직 안 넣음", "change": None}
+    cv = cv_summary(row)
+    if cv and cv["done"] >= 5:
+        word = "채택 권장" if cv["adopt"] else "보류 권장"
+        return {"cls": "good" if cv["adopt"] else "warn", "text": f"교차검증 {cv['wins']}/5 · {word}", "change": change}
+    if change is not None:
+        if change < 0:
+            return {"cls": "good", "text": f"확정 {change:+.1f}%", "change": change}
+        return {"cls": "none", "text": f"개선 없음 {change:+.1f}%", "change": change}
+    follow = {i["kind"]: i for i in row.get("followups") or []}
+    if "상위 5개 확정" in follow:
+        running = follow["상위 5개 확정"]["status"] == "running"
+        return {"cls": "run" if running else "wait", "text": "확정 진행 중" if running else "확정 대기", "change": None}
+    auto = row.get("auto") or {}
+    sd = (row.get("record") or {}).get("sd_pct")
+    gain, need = auto.get("gain_pct"), auto.get("need_pct")
+    if gain is None and state == "done" and record and row.get("best") is not None:
+        # searched before the automatic confirmation existed: the same rule (best trial against max(5%, 2 seed SD))
+        gain = (float(record) - float(row["best"])) / float(record) * 100
+        need = max(5.0, 2 * float(sd)) if sd is not None else 5.0
+    if gain is not None and not auto.get("queued"):
+        gain, need = float(gain), float(need or 0)
+        if gain <= 0:
+            return {"cls": "none", "text": f"개선 없음 {-gain:+.1f}%", "change": -gain}
+        if sd is not None and 2 * float(sd) > need - 1e-9 and gain < need:
+            return {"cls": "warn", "text": f"판단 불가 · 편차 {float(sd):.0f}%", "change": -gain}
+        if gain < need:
+            return {"cls": "none", "text": f"개선 작음 {-gain:.1f}%", "change": -gain}
+    best = _pct(row.get("best"), record)
+    if best is not None:
+        return {"cls": "none", "text": f"탐색 최고 {best:+.1f}% (확정 전)", "change": best}
+    return {"cls": "none", "text": "결과 없음", "change": None}
+
+
+def study_views(rows: list[dict[str, Any]], requests: list[dict[str, Any]],
+                decisions: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every study row with its title, kind, outcome and whether a re-search replaced it."""
+
+    replaced = superseded(rows, requests)
+    replacing = set(replaced.values())
+    out = []
+    for row in rows:
+        if "target" not in row:
+            out.append({**row, "title": row.get("name", ""), "kind": "", "outcome": outcome(row), "replaced_by": None})
+            continue
+        out.append({**row, "title": study_title(row, row["name"] in replacing), "kind": study_kind(row),
+                    "outcome": outcome(row, decision=decisions.get(row["name"]), replaced_by=replaced.get(row["name"])),
+                    "replaced_by": replaced.get(row["name"]), "decision": decisions.get(row["name"])})
+    return out
+
+
+# ----------------------------------------------------------------------------- schedule (Gantt) and queue lines
+
+def schedule(views: list[dict[str, Any]], requests: list[dict[str, Any]], plan: list[dict[str, Any]],
+             now: datetime) -> list[dict[str, Any]]:
+    """One line per study that was ever queued: its spans (search, top-5 confirmation, cross-validation,
+    reproduction) with start, end and state; spans still waiting take their expected times from the queue plan.
+    Lines are in the order the searches started."""
+
+    planned = {i["id"]: i for i in plan}
+    by_study = study_requests(requests)
+    lines = []
+    for view in views:
+        items = by_study.get(view.get("name"), [])
+        spans = []
+        for q in items:
+            status = q.get("status")
+            start, end = _t(q.get("started")), _t(q.get("finished"))
+            if status == "running":
+                item = planned.get(q["id"]) or {}
+                spans.append({"role": q["role"], "start": start or now, "end": _t(item.get("end_at")), "state": "running",
+                              "id": q["id"]})
+            elif status == "queued":
+                item = planned.get(q["id"]) or {}
+                if _t(item.get("start_at")):
+                    spans.append({"role": q["role"], "start": _t(item.get("start_at")), "end": _t(item.get("end_at")),
+                                  "state": "queued", "id": q["id"]})
+            elif start:
+                spans.append({"role": q["role"], "start": start, "end": end or start, "state": status, "id": q["id"]})
+        if not spans:
+            continue
+        lines.append({"name": view["name"], "title": view["title"], "outcome": view["outcome"], "spans": spans,
+                      "first": min(s["start"] for s in spans), "kind": view.get("kind")})
+    lines.sort(key=lambda x: x["first"])
+    return lines
+
+
+def queue_end(plan: list[dict[str, Any]]) -> datetime | None:
+    """When the last queued request is expected to end (None when unknown or the queue is empty)."""
+
+    if not plan or not all(i.get("end_at") for i in plan):
+        return None
+    return _t(plan[-1]["end_at"])
+
+
+# ----------------------------------------------------------------------------- charts' numbers
+
+def cycle_share(ledger: pd.DataFrame, experiment: str, target: str) -> float | None:
+    """The share of validation rows inside the ALD cycles for a 0.5 s full-process record: its MAE is the
+    row-weighted mix of the in-cycle and out-of-cycle MAE."""
+
+    if ledger is None or not len(ledger) or not {"mae", "mae_cycle", "mae_other", "base"} <= set(ledger.columns):
+        return None
+    rows = ledger[(ledger["base"] == experiment) & (ledger["target"] == target)]
+    rows = rows[rows["mae"].notna() & rows["mae_cycle"].notna() & rows["mae_other"].notna()]
+    if not len(rows):
+        return None
+    gap = rows["mae_cycle"].astype(float) - rows["mae_other"].astype(float)
+    keep = gap.abs() > 1e-12
+    if not keep.any():
+        return None
+    share = (rows["mae"].astype(float)[keep] - rows["mae_other"].astype(float)[keep]) / gap[keep]
+    value = float(np.median(share))
+    return min(1.0, max(0.0, value)) if math.isfinite(value) else None
+
+
+def _value(view: dict[str, Any], adopted_only: bool = False) -> tuple[float | None, float | None]:
+    """(record, value with the confirmed setting when it is a gain) of a study."""
+
+    record = (view.get("record") or {}).get("mean")
+    top = (view.get("top") or {}).get("mean")
+    gain = top is not None and record and float(top) < float(record)
+    if adopted_only:
+        gain = gain and (view.get("decision") or {}).get("kind") == "adopt"
+    return (float(record) if record else None), (float(top) if gain else (float(record) if record else None))
+
+
+def pair_changes(views: list[dict[str, Any]], ledger: pd.DataFrame | None) -> list[dict[str, Any]]:
+    """The 0.5 s pair per signal (the cycle model inside the cycles, the full-process model outside): how its
+    error changes with the confirmed gains against the records, plus the 1 s models on their own."""
+
+    live = [v for v in views if v.get("kind") and not v.get("replaced_by")]
+    cycle = {v["target"]: v for v in live if v["kind"] == "cycle"}
+    full = {v["target"]: v for v in live if v["kind"] == "full05"}
+    out = []
+    for target in sorted(set(cycle) & set(full)):
+        share = cycle_share(ledger, full[target].get("experiment") or str(full[target].get("base")), target)
+        (rc, nc), (rf, nf) = _value(cycle[target]), _value(full[target])
+        if share is None or None in (rc, nc, rf, nf):
+            continue
+        before = share * rc + (1 - share) * rf
+        after = share * nc + (1 - share) * nf
+        out.append({"label": short_target(target), "change": (after / before - 1) * 100 if before else 0.0})
+    for v in live:
+        if v["kind"] == "full1":
+            record, _ = _value(v)
+            top = (v.get("top") or {}).get("mean")
+            change = _pct(top, record) if top is not None else None
+            if record and change is not None:
+                out.append({"label": f"{short_target(v['target'])} (1초)", "change": change})
+    out.sort(key=lambda x: x["change"])
+    return out
+
+
+def forecast_line(views: list[dict[str, Any]], path: Path | None = None) -> dict[str, Any] | None:
+    """The forecasting progress line (``configs/plan/progress.yaml``: geometric mean of the remaining error of
+    the forecast targets, baseline = 100) and where the confirmed forecast gains would take it."""
+
+    path = path or PROGRESS_FILE
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except yaml.YAMLError:
+        return None
+    series = (doc or {}).get("forecast_remaining") or {}
+    points = [(str(p["label"]), float(p["value"]), str(p.get("note") or "")) for p in series.get("points") or []
+              if isinstance(p, dict) and p.get("value") is not None]
+    if not points:
+        return None
+    n = int(series.get("targets") or 8)
+    factor, gains = 1.0, []
+    for v in views:
+        if v.get("kind") == "forecast" and not v.get("replaced_by"):
+            record, value = _value(v)
+            if record and value and value < record:
+                factor *= value / record
+                gains.append(short_target(v["target"]))
+    estimate = None
+    if gains:
+        estimate = {"label": "확정 반영 시", "value": points[-1][1] * factor ** (1 / n), "gains": gains}
+    return {"points": points, "estimate": estimate, "title": str(series.get("title") or ""), "targets": n}
+
+
+def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per study with a cross-validation check (queued, running or done) or ready for one: the state of each fold."""
+
+    from .hpo import cv_ready
+
+    by_study = study_requests(requests)
+    out = []
+    for v in views:
+        if v.get("replaced_by") or not v.get("kind"):
+            continue
+        reqs = [q for q in by_study.get(v["name"], []) if q["role"] == "cv"]
+        folds = {f["fold"]: f for f in (v.get("cv") or {}).get("folds") or []}
+        if not reqs and not folds and not cv_ready(v):
+            continue
+        cells = []
+        for k in range(1, 6):
+            f = folds.get(f"cv{k}") or {}
+            mine = [q for q in reqs if re.search(rf"_cv{k}_(cur|best)$", str(q.get("name")))]
+            states = {q.get("status") for q in mine}
+            if f.get("change_pct") is not None:
+                cells.append({"state": "win" if f["change_pct"] < 0 else "lose", "change": f["change_pct"]})
+            elif "running" in states:
+                cells.append({"state": "run", "change": None})
+            elif "queued" in states:
+                cells.append({"state": "wait", "change": None})
+            else:
+                cells.append({"state": "none", "change": None})
+        summary = cv_summary(v)
+        detail = ""
+        if summary and summary["done"] >= 5:
+            verdict = "채택 권장" if summary["adopt"] else "보류 권장"
+            detail = f"{verdict} · 5묶음 중 {summary['wins']}묶음에서 나음 · 평균 {summary['mean']:+.1f}%"
+        elif any(c["state"] in ("run", "wait", "win", "lose") for c in cells):
+            verdict = "진행 중" if any(c["state"] == "run" for c in cells) else (
+                f"{sum(c['state'] in ('win', 'lose') for c in cells)}/5 끝남" if any(c["state"] in ("win", "lose") for c in cells)
+                else "대기")
+        else:
+            verdict = "안 넣음"
+        out.append({"name": v["name"], "title": v["title"], "cells": cells, "verdict": verdict, "detail": detail,
+                    "adopt": bool(summary and summary["adopt"]), "done": bool(summary and summary["done"] >= 5)})
+    out.sort(key=lambda r: (r["done"], not any(c["state"] == "run" for c in r["cells"]), r["title"]))
+    return out
+
+
+def daily_hours(requests: list[dict[str, Any]], now: datetime, days: int = 14) -> list[dict[str, Any]]:
+    """GPU-busy hours per day by kind of request (search, confirmation, check, other) over the last ``days``."""
+
+    from .hpo import request_label
+
+    start = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    out = [{"day": start + timedelta(days=i), "search": 0.0, "confirm": 0.0, "cv": 0.0, "other": 0.0} for i in range(days)]
+    for q in requests:
+        begin = _t(q.get("started"))
+        end = _t(q.get("finished")) or (now if q.get("status") == "running" else None)
+        if not begin or not end or end <= begin:
+            continue
+        kind = ROLES.get(request_label(q)[0], "other")
+        kind = "other" if kind == "refcheck" else kind
+        for d in out:
+            lo, hi = max(begin, d["day"]), min(end, d["day"] + timedelta(days=1))
+            if hi > lo:
+                d[kind] += (hi - lo).total_seconds() / 3600
+    return out
+
+
+# ----------------------------------------------------------------------------- proposals
+
+def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]], log: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a proposal needs to know whether it can be queued now and how long it would take."""
+
+    from .hpo import cv_candidates, request_label
+
+    active: dict[str, str] = {}
+    cv_active, finished = set(), set()
+    for q in requests:
+        if q.get("undone"):
+            continue
+        kind, study = request_label(q)
+        if q.get("status") in ("queued", "running"):
+            active[str(q.get("name"))] = q["status"]
+            if kind == "교차검증 확인" and study:
+                cv_active.add(study)
+        elif q.get("status") == "done":
+            finished.add(str(q.get("name")))
+    paces = [float((v.get("progress") or {}).get("per_trial_min")) for v in views
+             if (v.get("progress") or {}).get("per_trial_min")]
+    return {"views": {v["name"]: v for v in views if "name" in v}, "active": active, "finished": finished,
+            "cv_active": cv_active, "cv_candidates": cv_candidates([v for v in views if "target" in v]),
+            "adopted": any(e["kind"] == "adopt" for e in log), "pace": float(np.median(paces)) if paces else None}
+
+
+def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    """Whether a proposal can be queued now (``ok``), what it would queue (``names``, ``requests``, ``minutes``) and
+    a short status for the chip."""
+
+    action = p.get("action") or {}
+    kind = action.get("kind")
+    out: dict[str, Any] = {"ok": False, "names": [], "requests": 0, "minutes": None, "status": "", "cls": ""}
+    if p.get("after") == "adopt" and not ctx["adopted"]:
+        return {**out, "status": "채택 뒤"}
+    hours = p.get("hours")
+    if kind == "cv_check":
+        target = action.get("studies")
+        want = ctx["cv_candidates"] if target in (None, "confirmed") else [str(n) for n in _as_list(target)]
+        names = [n for n in want if n not in ctx["cv_active"] and not (ctx["views"].get(n) or {}).get("cv")]
+        if names:
+            fits = [((ctx["views"].get(n) or {}).get("record") or {}).get("fit_minutes") for n in names]
+            known = [float(f) for f in fits if f is not None and math.isfinite(float(f))]
+            minutes = sum(known) * CV_REQUESTS if len(known) == len(fits) else None
+            return {**out, "ok": True, "names": names, "requests": CV_REQUESTS * len(names), "minutes": minutes}
+        waiting = [n for n in want if n in ctx["cv_active"]]
+        if waiting:
+            return {**out, "status": f"대기열에 있음 · {len(waiting)}개", "cls": "run"}
+        return {**out, "status": "넣을 것 없음"}
+    if kind in ("studies", "top"):
+        names = [str(n) for n in _as_list(action.get("names"))]
+        free, states = [], []
+        for n in names:
+            v = ctx["views"].get(n) or {}
+            state = v.get("state")
+            if kind == "top":
+                waiting = any(i.get("kind") == "상위 5개 확정" for i in v.get("followups") or [])
+                if state == "done" and not v.get("top") and not waiting:
+                    free.append(n)
+                else:
+                    states.append("확정 있음" if v.get("top") else ("대기 중" if waiting else "탐색 전"))
+            elif state in ("new", "partial", "failed", "cancelled"):
+                free.append(n)
+            else:
+                states.append({"running": f"실행 중 {v.get('finished', 0)} / {v.get('budget', 0)}", "queued": "대기 중",
+                               "done": "끝남"}.get(str(state), str(state or "설정 없음")))
+        if free:
+            minutes = None
+            if kind == "studies" and ctx["pace"]:
+                minutes = sum(ctx["pace"] * max(0, int((ctx["views"].get(n) or {}).get("budget", 0))
+                                                - int((ctx["views"].get(n) or {}).get("finished", 0))) for n in free)
+            elif hours:
+                minutes = float(hours) * 60
+            return {**out, "ok": True, "names": free, "requests": len(free) * (5 if kind == "top" else 1), "minutes": minutes}
+        cls = "run" if any(s.startswith("실행 중") or s == "대기 중" for s in states) else ""
+        return {**out, "status": " · ".join(dict.fromkeys(states)) or "넣을 것 없음", "cls": cls}
+    if kind == "experiments":
+        names = [str(n) for n in _as_list(action.get("names"))]
+        busy = [n for n in names if n in ctx["active"]]
+        if busy:
+            return {**out, "status": "실행 중" if "running" in {ctx["active"][n] for n in busy} else "대기 중", "cls": "run"}
+        return {**out, "ok": True, "names": names, "requests": len(names), "minutes": float(hours) * 60 if hours else None}
+    return {**out, "status": str(p.get("status") or "참고")}
+
+
+def hours_text(minutes: float | None) -> str:
+    if minutes is None:
+        return "시간 모름"
+    if minutes < 90:
+        return f"약 {max(1, round(minutes))}분"
+    return f"약 {minutes / 60:.0f}시간" if minutes >= 600 else f"약 {minutes / 60:.1f}시간"

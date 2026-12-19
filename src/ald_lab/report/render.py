@@ -25,8 +25,8 @@ from ..data.raw import DATE_COLUMN, META_COLUMNS, TIME_COLUMN
 from ..journal import STAGE_LABELS
 from ..models import defaults as model_defaults
 from ..models.cards import model_card, task_card
-from ..paths import PROJECT_ROOT
-from . import archs, diagram, lab, overview, player
+from ..paths import PROJECT_ROOT, resolve_paths
+from . import archs, diagram, lab, ops, overview, player
 from . import design as design_notes
 from .analysis import (
     CLEAR_SE,
@@ -66,13 +66,17 @@ from .diagram import (
 )
 
 TABS = (
-    ("summary", "요약"),
+    ("ops-progress", "진행 현황"),  # 실험 운영 (report/ops.py): graphs, decisions, launching, studies, requests
+    ("ops-decide", "결정할 일"),
+    ("ops-launch", "실험 넣기 · 대기열"),
+    ("ops-search", "탐색 결과"),
+    ("ops-records", "누적 기록"),
+    ("summary", "요약"),  # 보고서 (읽기)
     ("inputs", "In (입력)"),
     ("outputs", "Out (출력)"),
     ("models", "Function (모델)"),
     ("flow", "Code Flow Chart"),
     ("hparams", "Hyper Parameter"),
-    ("lab", "하이퍼파라미터 탐색"),
     ("results", "성능표"),
     ("weights", "가중치·실행 파일"),
     ("demo", "추론 시연"),
@@ -80,14 +84,18 @@ TABS = (
     ("history", "이전 실험"),
     ("plan", "다음 실험"),
 )
-# Left sidebar: tabs grouped by the reporting order (data → model → hyperparameters → results → records).
+# Left sidebar: 실험 운영 (the screens one works in, each with its own hint and badge) above 보고서 (읽기), whose tabs
+# are grouped by the reporting order (data → model → results → records).
+OPS_NAV = ("ops-progress", "ops-decide", "ops-launch", "ops-search", "ops-records")
+OPS_CLASS = ' class="ops"'
+READ_ONLY = ' class="o-ro"'  # the view-only server: buttons hidden (they would be refused anyway)
+OPS_BADGES = {"ops-decide": "decide", "ops-launch": "launch"}
 NAV_GROUPS = (
     ("요약", "home", ("summary",)),
-    ("데이터", "data", ("inputs", "outputs")),
-    ("모델", "model", ("models", "flow")),
-    ("하이퍼파라미터", "tune", ("hparams", "lab")),
-    ("결과", "chart", ("results", "weights", "demo")),
-    ("기록", "notes", ("notes", "history", "plan")),
+    ("데이터 (In · Out)", "data", ("inputs", "outputs")),
+    ("모델 (구조 · 흐름도)", "model", ("models", "flow", "hparams")),
+    ("성능 (성능표 · 추론 시연)", "chart", ("results", "weights", "demo")),
+    ("기록 · 계획", "notes", ("notes", "history", "plan")),
 )
 NAV_ICONS = {
     "home": "M3 11 12 4l9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
@@ -382,7 +390,7 @@ def _patchtst_status(data: ReportData) -> str:
         return ""
     return (table(["과제", "대상 [단위]", "기준선 오차", "PatchTST 최고", "기준선 대비", "판정", "최종 모델"], rows)
             + f'<p class="sub">{lab.decision_rule_text()} 자세한 내용은 '
-            '<a href="#lab">하이퍼파라미터 탐색</a> 탭에 있습니다.</p>')
+            '<a href="#ops-search">탐색 결과</a> 화면에 있습니다.</p>')
 
 
 def _horizon_set(exps: list[Experiment]) -> list[str]:
@@ -1212,8 +1220,12 @@ MODULE_ROLES = {
     "report.player": "추론 재생기 (추론 시연 탭 · ald-predict --html)",
     "launch": "대기열·작업자: 대시보드에서 고른 설정으로 학습 (ald-queue)", "ledger": "누적 기록: 모든 실행의 설정과 결과",
     "stages": "모델 선정 단계: 탐색 순위 · 전체 적용 · 대안 판정",
-    "hpo": "하이퍼파라미터 극한 탐색: Optuna 다변수 탐색 · 조기 중단 · 포화 판정 (ald-hpo)", "server": "실험실 서버: 보고서 + 하이퍼파라미터 탐색 (ald-lab-server)",
-    "report.lab": "하이퍼파라미터 탐색 탭", "report.overview": "요약 탭: 결론 문장 · 대상별 오차 · 기록 추이 · 실험 로드맵 그림", "models.constraints": "조합 검사 (head 수 · patch 길이)",
+    "hpo": "하이퍼파라미터 극한 탐색: Optuna 다변수 탐색 · 조기 중단 · 포화 판정 (ald-hpo)",
+    "server": "실험실 서버: 보고서 + 실험 운영 화면 API (ald-lab-server)",
+    "board": "운영 보드: 결정 · 의견 · 실험 종료 보고 · 탐색별 결과 판정 · 일정",
+    "report.ops": "실험 운영 화면: 진행 현황 · 결정할 일 · 실험 넣기 · 탐색 결과 · 누적 기록",
+    "report.opscharts": "실험 운영 그래프: 일정 · 변화 막대 · 교차검증 칸 · 최고 기록 곡선",
+    "report.lab": "직접 설정 양식 · 이전 방식 탐색 표", "report.overview": "요약 탭: 결론 문장 · 대상별 오차 · 기록 추이 · 실험 로드맵 그림", "models.constraints": "조합 검사 (head 수 · patch 길이)",
     "dashboard.views.launcher": "대시보드: 새 실험 실행 · 진행 상황", "dashboard.views.records": "대시보드: 누적 기록",
     "dashboard.app": "대시보드 시작·페이지 구성", "dashboard.state": "대시보드가 읽는 결과 파일",
     "dashboard.ui": "표·차트·KPI 공통 부품", "dashboard.theme": "차트 색·글꼴", "dashboard.tokens": "색 토큰 (보고서와 공유)",
@@ -3113,6 +3125,8 @@ function show(id){const el=id&&document.getElementById(id);const sec=(el&&el.clo
     g.classList.toggle('has-on',has);g.classList.toggle('open',has);});
   document.querySelectorAll('main>section').forEach(s=>s.classList.toggle('on',s===sec));
   document.body.classList.remove('navopen');
+  const on=tabs.find(b=>b.dataset.tab===sec.id),cr=document.getElementById('o-crumb');
+  if(on&&cr){cr.textContent=on.dataset.crumb||'';const b=document.createElement('b');b.textContent=on.dataset.label||on.textContent;cr.appendChild(b);}
   return el&&el!==sec?el:null;}
 tabs.forEach(b=>b.addEventListener('click',()=>{history.replaceState(null,'','#'+b.dataset.tab);show(b.dataset.tab);window.scrollTo(0,0);}));
 document.querySelectorAll('nav .grph').forEach(h=>h.addEventListener('click',()=>h.parentElement.classList.toggle('open')));
@@ -3140,36 +3154,70 @@ tb.addEventListener('click',()=>{const r=document.documentElement;const dark=r.d
 
 DEFAULT_THEME = "dark"  # the page opens dark; the header button switches to light, and print is always light
 
+SHELL_CSS = """
+.side .navlabel{display:flex;align-items:center;gap:8px;letter-spacing:.06em}
+.side .navlabel i{width:3px;height:12px;border-radius:2px;background:var(--s1)} .side .navlabel.rep i{background:var(--muted)}
+.side .navlabel.rep{margin-top:10px}
+.side .item.ops{align-items:center;padding:7px 12px}
+.side .item.ops span small{display:block;font-size:11px;font-weight:400;opacity:.6;line-height:1.3}
+.side .item.ops.on svg{stroke:#8fbcf2}
+.side .badge{margin-left:auto;font-size:11px;font-weight:600;padding:0 7px;border-radius:999px;background:rgba(255,255,255,.1);
+  color:var(--side-text);line-height:18px} .side .badge.hot{background:rgba(250,178,25,.28);color:#fff}
+.side .badge[hidden]{display:none}
+header.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;max-width:none;margin:0;padding:10px 24px;
+  min-height:56px;box-sizing:border-box;background:var(--page);border-bottom:1px solid var(--line)}
+.crumb{color:var(--muted);font-size:13px;white-space:nowrap} .crumb b{color:var(--text);font-weight:600}
+.tright{margin-left:auto;display:flex;align-items:center;gap:14px;min-width:0;justify-content:flex-end}
+.tright>span{min-width:0}
+html.o-ro .o-live{display:none!important}
+@media (max-width:900px){.tright .o-gsel>span{display:none} .crumb{overflow:hidden;text-overflow:ellipsis}}
+@media (max-width:640px){header.topbar{flex-wrap:wrap;padding:8px 16px} .tright{width:100%;justify-content:flex-start;gap:8px;flex-wrap:wrap}
+  .o-pill{max-width:calc(100vw - 32px)}}
+@media print{header.topbar{display:none}}
+"""
 
-def render(data: ReportData, *, examples: bool = True, public: bool = False) -> str:
-    """The report page. ``public``: the view-only dashboard — no server paths or code version in the header.
-    Without replay data (``examples=False`` or nothing to replay) the 추론 시연 tab is left out."""
+
+def render(data: ReportData, *, examples: bool = True, public: bool = False,
+           ops_state: dict[str, Any] | None = None) -> str:
+    """The report page. ``public``: the view-only dashboard — no server paths or code version in the header, no
+    buttons. Without replay data (``examples=False`` or nothing to replay) the 추론 시연 tab is left out.
+    ``ops_state``: what the 실험 운영 screens show (:func:`ops.gather`; read here when not given)."""
 
     demo_items = _demo_items(data) if examples else []
     tabs = [t for t in TABS if t[0] != "demo" or demo_items]
+    live = not public
+    if ops_state is None:
+        try:
+            ops_state = ops.gather(resolve_paths(work_root=data.work_root), ledger=data.ledger)
+        except Exception as exc:  # noqa: BLE001  (the report must still be written)
+            ops_state = ops.empty_state(data.work_root, f"{type(exc).__name__}: {exc}")
     sections = {
         "summary": _summary(data), "inputs": _inputs(data), "outputs": _outputs(data), "models": _models(data),
-        "flow": _flow(data), "hparams": _hparams(data), "lab": lab.lab_section(data.ledger), "results": _results(data, examples), "weights": _weights(data),
+        "flow": _flow(data), "hparams": _hparams(data), "results": _results(data, examples), "weights": _weights(data),
         "demo": _demo(data, demo_items, examples), "notes": _notes(data),
         "history": _history(data), "plan": _plan(data),
+        **ops.sections(ops_state, live=live, ledger=data.ledger),
     }
-    nav = _sidebar(tabs)
-    body = "".join(f'<section id="{k}"><h2>{e(v)}</h2>{sections[k]}</section>' for k, v in tabs)
+    nav = _sidebar(tabs, ops.badges(ops_state))
+    body = "".join(f'<section id="{k}"{OPS_CLASS if k in OPS_NAV else ""}><h2>{e(v)}</h2>{sections[k]}</section>'
+                   for k, v in tabs)
     smoke = any(x.smoke for x in data.experiments)
     meta = (f"{data.created:%Y-%m-%d %H:%M} 기준 · 보기 전용" if public else
             f"{data.created:%Y-%m-%d %H:%M} 생성 · 코드 {_git_commit()} · 결과 폴더 {e(data.work_root)}")
     meta += " · <b>smoke(축소 확인) 결과 포함</b>" if smoke else ""
     return (
-        f'<!doctype html><html lang="ko" data-theme="{DEFAULT_THEME}"><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="ko" data-theme="{DEFAULT_THEME}"{"" if live else READ_ONLY}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>ALD 실험 보고 {data.created:%Y-%m-%d}</title><style>{_css()}{player.PLAYER_CSS}{lab.LAB_CSS}</style></head><body>"
-        f'<nav class="side" aria-label="보고서 목차">{nav}<div class="sidefoot">'
+        f"<title>ALD 실험 보고 {data.created:%Y-%m-%d}</title>"
+        f"<style>{_css()}{player.PLAYER_CSS}{lab.LAB_CSS}{ops.OPS_CSS}{SHELL_CSS}</style></head><body>"
+        f'<nav class="side" aria-label="화면 목록">{nav}<div class="sidefoot">'
         f'<button class="themebtn" type="button">밝게 / 어둡게</button><div class="meta">{meta}</div></div></nav>'
-        '<div class="scrim"></div><div class="content"><header>'
-        f'<h1><button class="navbtn" type="button" aria-label="목차 열기">{_icon("menu")}</button>'
-        "ALD 공정 시계열 모델 실험 보고</h1></header>"
-        f"<main>{body}</main></div>"
-        f"<script>{_JS}{_THEME_JS}{player.PLAYER_JS}{lab.LAB_JS}</script></body></html>"
+        '<div class="scrim"></div><div class="content"><header class="topbar">'
+        f'<button class="navbtn" type="button" aria-label="목차 열기">{_icon("menu")}</button>'
+        '<div class="crumb" id="o-crumb"></div>'
+        f'<div class="tright">{ops.topbar_right(ops_state, live=live)}</div></header>'
+        f'<main>{body}</main></div><div id="o-toast" role="status" hidden></div>'
+        f"<script>{_JS}{_THEME_JS}{player.PLAYER_JS}{lab.LAB_JS}{ops.OPS_JS}</script></body></html>"
     )
 
 
@@ -3177,20 +3225,39 @@ def _icon(name: str, cls: str = "") -> str:
     return f'<svg viewBox="0 0 24 24" aria-hidden="true"{f" class={chr(34)}{cls}{chr(34)}" if cls else ""}><path d="{NAV_ICONS[name]}"/></svg>'
 
 
-def _sidebar(tabs: list[tuple[str, str]]) -> str:
-    """The left navigation: one button per single-tab group, a folding group otherwise (tabs not present are left out)."""
+def _sidebar(tabs: list[tuple[str, str]], badges: dict[str, dict[str, Any]] | None = None) -> str:
+    """The left navigation: 실험 운영 (one button per screen, with a hint and a badge for what waits) above 보고서
+    (읽기) (one button per single-tab group, a folding group otherwise; tabs not present are left out). Every button
+    carries where it sits (``data-crumb``) for the top bar."""
 
     names = dict(tabs)
+    badges = badges or {}
     out = ['<div class="brand"><b>ALD Lab</b><span>PEALD SiN 공정 trace · PatchTST</span></div>',
-           '<div class="navlabel">NAVIGATION</div>']
+           '<div class="navlabel"><i></i>실험 운영</div>']
+    hints = {key: hint for key, _, hint in ops.SCREENS}
+    for key in OPS_NAV:
+        if key not in names:
+            continue
+        badge = ""
+        if key in OPS_BADGES:
+            b = badges.get(OPS_BADGES[key]) or {}
+            badge = (f'<b class="badge{" hot" if b.get("hot") else ""}" data-badge="{OPS_BADGES[key]}"'
+                     f'{"" if b.get("n") else " hidden"}>{int(b.get("n") or 0)}</b>')
+        out.append(f'<button class="item ops" type="button" data-tab="{key}" data-crumb="실험 운영 › " '
+                   f'data-label="{e(names[key])}"><svg viewBox="0 0 24 24" aria-hidden="true">{ops.SCREEN_ICONS[key]}</svg>'
+                   f'<span>{e(names[key])}<small>{e(hints.get(key, ""))}</small></span>{badge}</button>')
+    out.append('<div class="navlabel rep"><i></i>보고서 (읽기)</div>')
     for title, icon, keys in NAV_GROUPS:
         keys = [k for k in keys if k in names]
         if not keys:
             continue
         if len(keys) == 1:
-            out.append(f'<button class="item" type="button" data-tab="{keys[0]}">{_icon(icon)}<span>{e(names[keys[0]])}</span></button>')
+            out.append(f'<button class="item" type="button" data-tab="{keys[0]}" data-crumb="보고서 › " '
+                       f'data-label="{e(names[keys[0]])}">{_icon(icon)}<span>{e(names[keys[0]])}</span></button>')
             continue
-        subs = "".join(f'<button type="button" data-tab="{k}"><span>{e(names[k])}</span></button>' for k in keys)
+        crumb = f"보고서 › {title.split(' (')[0]} › "
+        subs = "".join(f'<button type="button" data-tab="{k}" data-crumb="{e(crumb)}" data-label="{e(names[k])}">'
+                       f"<span>{e(names[k])}</span></button>" for k in keys)
         out.append(f'<div class="grp"><button class="grph" type="button">{_icon(icon)}<span>{e(title)}</span>'
                    f'{_icon("chev", "chev")}</button><div class="sub">{subs}</div></div>')
     return "".join(out)

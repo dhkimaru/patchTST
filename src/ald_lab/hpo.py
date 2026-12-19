@@ -213,16 +213,18 @@ def record_run(spec: StudySpec, paths: LabPaths, *, ledger: pd.DataFrame | None 
     return rows.iloc[0].to_dict() if len(rows) else None
 
 
-def study_base_doc(spec: StudySpec, paths: LabPaths | None = None) -> tuple[dict[str, Any], str]:
+def study_base_doc(spec: StudySpec, paths: LabPaths | None = None, *,
+                   ledger: pd.DataFrame | None = None) -> tuple[dict[str, Any], str]:
     """The experiment document a study (and its confirmation runs) builds on, and where it came from.
 
     A study measured against a record uses the record run's own experiment file, so its data conditions (input set,
     region, exclusions, training defaults) are the ones the record was trained with. Runs started from the dashboard
     keep a chosen input set as their default, which the configs base does not know; searching on the configs base
-    made the current-setting trial 23~43% worse than its record (12-14). Without a record: the configs base."""
+    made the current-setting trial 23~43% worse than its record (12-14). Without a record: the configs base.
+    ``ledger`` reuses an already collected record (collecting it reads every run folder)."""
 
     if paths is not None and spec.enqueue_from:
-        row = record_run(spec, paths)
+        row = record_run(spec, paths, ledger=ledger)
         source = Path(str(row["exp_dir"])) / "experiment.yaml" if row else None
         if source is not None and source.is_file():
             return yaml.safe_load(source.read_text(encoding="utf-8")) or {}, str(source)
@@ -1478,7 +1480,16 @@ def _live_info(spec: StudySpec, paths: LabPaths, request: dict[str, Any] | None)
     workers = _workers(request.get("gpus")) if request else int((old.get("run") or {}).get("workers") or 4)
     pace = progress(trials, spec.trials, since=request.get("started") if running else None, workers=workers)
     imp = old.get("importances") or {}
-    return {"counts": _counts(study), "finished": pace["finished"], "progress": pace,
+    curve, low = [], None  # best so far, at the completed-trial counts where it improved (the progress charts)
+    for count, value in enumerate(values, start=1):
+        if low is None or value < low:
+            low = value
+            curve.append([count, value])
+    ranked = sorted(done, key=lambda t: t.value)[:5]  # the trials the top-5 confirmation retrains, in its order
+    return {"curve": curve, "complete": len(values),
+            "ranked": [{"number": t.number, "value": float(t.value), "params": _actual(t)} for t in ranked],
+            "reference_params": _actual(ref) if ref else None,
+            "counts": _counts(study), "finished": pace["finished"], "progress": pace,
             "best": best.value if best else None, "best_number": best.number if best else None,
             "reference": ref.value if ref else None, "ref_version": version, "ref_pending": pending_ref,
             "ref_check": reference_check(spec, paths, ref),
@@ -1622,7 +1633,8 @@ def studies_status(paths: LabPaths, folder: Path | None = None) -> dict[str, Any
         req = latest.get(spec.name)
         row: dict[str, Any] = {
             "name": spec.name, "file": path.name, "description": spec.description, "label": study_label(spec, task),
-            "target": spec.target, "model": spec.model, "objective": spec.objective,
+            "target": spec.target, "model": spec.model, "objective": spec.objective, "base": spec.base,
+            "experiment": str((spec.enqueue_from or {}).get("experiment") or ""),
             "unit": unit_of(spec.target, None), "budget": spec.trials, "task": task,
             "request": req.get("id") if req else None, "request_status": req.get("status") if req else None,
             "report": f"hpo_{spec.name}.txt", "finished": 0, "counts": None, "progress": None,
@@ -1642,6 +1654,7 @@ def studies_status(paths: LabPaths, folder: Path | None = None) -> dict[str, Any
                     info = {"error": f"{type(exc).__name__}: {exc}"}
                 _STATUS_CACHE[spec.name] = (key, info)
             row.update(info)
+        row["auto"] = _read_json_file(study_dir(paths, spec.name) / "auto_confirm.json")
         for key_name, reader, extra in (("record", record_baseline, (ledger_cache,)),
                                         ("refcheck", refcheck_results, ()), ("top", top_results, ()),
                                         ("cv", cv_results, ())):
@@ -1871,17 +1884,26 @@ def auto_confirm(spec: StudySpec, paths: LabPaths, *, gpus: str = "auto") -> dic
 CV_SPLITS = "split_v2_cv{}"
 
 
+def confirmed_gain(row: dict[str, Any]) -> bool:
+    """The top-k confirmation (several seeds) beat the record: the only gains worth a cross-validation check."""
+
+    top, record = row.get("top") or {}, row.get("record") or {}
+    return bool(top.get("mean") is not None and record.get("mean") and top["mean"] < float(record["mean"]))
+
+
+def cv_ready(row: dict[str, Any]) -> bool:
+    """A confirmed gain with no cross-validation check yet (done, waiting or running) and the study at rest."""
+
+    waiting = any(f.get("kind") == "교차검증 확인" for f in row.get("followups") or [])
+    return (confirmed_gain(row) and not row.get("cv") and not waiting
+            and row.get("state") not in ("running", "queued"))
+
+
 def cv_candidates(rows: list[dict[str, Any]]) -> list[str]:
     """Studies whose top-k confirmation beat their record and that have no cross-validation check yet (done or
     queued): the ones the next adoption step needs. Virtual sensors first, forecasting last (it trains longest)."""
 
-    picked = []
-    for row in rows:
-        top, record = row.get("top") or {}, row.get("record") or {}
-        waiting = any(f.get("kind") == "교차검증 확인" for f in row.get("followups") or [])
-        if (top.get("mean") is not None and record.get("mean") and top["mean"] < float(record["mean"])
-                and not row.get("cv") and not waiting and row.get("state") not in ("running", "queued")):
-            picked.append(row)
+    picked = [row for row in rows if cv_ready(row)]
     picked.sort(key=lambda r: (r.get("task") == "forecast", r["name"]))
     return [r["name"] for r in picked]
 
@@ -1907,15 +1929,23 @@ def _best_confirmed(spec: StudySpec, paths: LabPaths, context_seconds: float) ->
 
 
 def cv_check_docs(spec: StudySpec, paths: LabPaths, *, folds: list[int] | None = None,
-                  seeds: list[int] | None = None) -> list[dict[str, Any]]:
+                  seeds: list[int] | None = None, ledger: pd.DataFrame | None = None) -> list[dict[str, Any]]:
     """Experiments that set the current setting (the record) and the study's best setting side by side on the
     cross-validation folds, under the record run's data conditions: does the gain found on the validation runs hold
-    on other runs? One experiment per fold and setting (an experiment has one window length)."""
+    on other runs? One experiment per fold and setting (an experiment has one window length).
 
-    row = record_run(spec, paths)
+    The record is collected once here (or passed in as ``ledger``): it reads every run folder, and the button that
+    checked eleven studies at once used to collect it five times per study, so the request ran for many minutes
+    without an answer (12-19)."""
+
+    if ledger is None:
+        from .ledger import collect_ledger
+
+        ledger = collect_ledger(paths.work_root)
+    row = record_run(spec, paths, ledger=ledger)
     if row is None:
         raise StudyError(f"{spec.name}: 누적 기록에 지금 설정이 없습니다")
-    base, _ = study_base_doc(spec, paths)
+    base, _ = study_base_doc(spec, paths, ledger=ledger)
     best_params, best_context = _best_confirmed(spec, paths, float((base.get("window") or {}).get("context_seconds", 192)))
     settings = (("cur", "지금 설정", dict(row["params"] or {}), float(row["context_seconds"]), {}),
                 ("best", "탐색 최고 설정", best_params, best_context, dict(spec.train)))

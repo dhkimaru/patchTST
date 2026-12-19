@@ -1,4 +1,4 @@
-"""The lab server: the live report, the plan/submit API of the 하이퍼파라미터 탐색 tab, steps 2 and 3 (synthetic data)."""
+"""The lab server: the live report, the plan/submit API of the 실험 넣기 screen, steps 2 and 3 (synthetic data)."""
 
 from __future__ import annotations
 
@@ -101,8 +101,8 @@ def test_lab_server_end_to_end(lab, bases, tmp_path):  # noqa: F811
 
         server.rebuild()
         page = _http(port, "/")
-        assert "하이퍼파라미터 탐색" in page and 'id="lab-live"' in page and "모델 선정 단계" in page
-        assert "<script src" not in page
+        assert not server.build_error and 'id="ops-progress"' in page and 'id="lab-form"' in page
+        assert "모델 선정 단계별 현황" in page and "data-badge=" in page and "<script src" not in page
     finally:
         httpd.shutdown()
         httpd.server_close()

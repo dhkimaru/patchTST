@@ -754,7 +754,9 @@ def test_cv_check_compares_current_and_best_fold_by_fold(lab, tmp_path, monkeypa
     assert hpo.request_label({"name": "cvc_cv3_best"}) == ("교차검증 확인", "cvc")
     monkeypatch.setattr(hpo, "study_files", lambda folder_=None: [study])
     monkeypatch.setattr(launch, "ensure_worker", lambda work_root: False)
-    assert 'data-hpo-cv="cvc"' in hpo_html(paths, live=True)  # a finished study with a record offers the check
+    assert 'data-hpo-cv="cvc"' not in hpo_html(paths, live=True)  # no confirmed gain: nothing to check (12-19)
+    monkeypatch.setattr(hpo, "top_results", lambda spec, paths_: {"label": "cvc_r1", "mean": 1e-9, "seeds": 3, "settings": 1})
+    assert 'data-hpo-cv="cvc"' in hpo_html(paths, live=True)  # a confirmed gain with a record offers the check
     ids = Lab(paths, examples=False).hpo_cvcheck({"name": "cvc", "gpus": "cpu"})["ids"]
     page = hpo_html(paths, live=True)
     assert len(ids) == 10 and "교차검증 확인: 1번째로 대기" in page and 'data-hpo-cv="cvc"' not in page

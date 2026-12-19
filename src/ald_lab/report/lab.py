@@ -445,7 +445,7 @@ def hpo_html(paths: Any, *, live: bool = True) -> str:
 
     r = _h()
     try:
-        from ..hpo import STATE_NAMES, studies_status
+        from ..hpo import STATE_NAMES, cv_ready, studies_status
 
         st = studies_status(paths)
     except Exception as exc:  # noqa: BLE001  (optuna missing on this server, unreadable file …)
@@ -505,9 +505,7 @@ def hpo_html(paths: Any, *, live: bool = True) -> str:
                 and c["complete"] and not row.get("top") and not waiting):
             acts.append(f'<button type="button" class="pl-btn" data-arm="한 번 더 누르면 넣습니다" data-hpo-top="{name}" '
                         'title="탐색 상위 5개 설정을 seed 42·43·44로 다시 학습해 결과를 확정합니다 (대기열)">상위 5개 확정</button>')
-        cv_waiting = any(i["kind"] == "교차검증 확인" for i in row.get("followups") or [])
-        if (live and state not in ("running", "queued", "new") and row.get("has_reference_source") and c["complete"]
-                and not row.get("cv") and not cv_waiting):
+        if live and row.get("has_reference_source") and cv_ready(row):  # a confirmed gain only (12-19)
             acts.append(f'<button type="button" class="pl-btn" data-arm="한 번 더 누르면 넣습니다" data-hpo-cv="{name}" '
                         'title="지금 설정과 이 탐색의 최고 설정(확정했으면 그 설정)을 교차검증 5묶음 × seed 3개로 비교합니다 '
                         '(대기열, 요청 10건): 검증 run에서 찾은 개선이 다른 run에서도 유지되는지 확인">교차검증 확인</button>')
@@ -545,52 +543,6 @@ def hpo_html(paths: Any, *, live: bool = True) -> str:
             "예상 시각은 지금까지의 속도로 계산합니다. GPU 메모리가 모자란 설정은 batch를 조각내 같은 실효 batch로 학습하고, "
             "trial 하나는 최대 120분까지만 GPU를 씁니다. 탐색 설정 파일을 고치면 대기 중인 탐색에도 시작할 때 반영됩니다.</p>")
     return head + queue + table + folded + submit + note
-
-
-# ----------------------------------------------------------------------------- the tab
-
-def lab_section(ledger: pd.DataFrame) -> str:
-    """The tab as written into the report file (live parts are filled in by the lab server)."""
-
-    return (
-        '<p class="note">주 모델은 PatchTST입니다. <b>① 대표 대상으로 PatchTST 하이퍼파라미터 조합을 탐색</b>하고, '
-        "<b>② 상위 조합을 모든 대상에 정식 학습</b>한 뒤, <b>③ 기준선을 넘지 못한 대상에만 다른 모델</b>을 적용합니다. "
-        "결과는 성능표와 Hyper Parameter ⑦ 누적 기록에도 반영됩니다.</p>"
-        '<div class="lab-note" id="lab-offline"><b>실행 기능은 서버에서 열 때 켜집니다.</b> 서버에서 '
-        "<code>bash scripts/lab.sh</code>, 노트북에서 SSH 터널을 연 뒤 브라우저로 접속하면 이 탭에서 바로 조합을 골라 학습하고 "
-        "진행 상황을 볼 수 있습니다. 지금 보이는 표는 보고서 생성 시점의 기록입니다.</div>"
-        '<div id="lab-live" hidden>'
-        '<div class="lab-note" id="lab-readonly" hidden><b>보기 전용 화면입니다.</b> 학습은 담당자가 별도로 실행하며, '
-        "이 화면에서는 진행 상황과 결과를 확인할 수 있습니다. 학습이 끝나면 화면 상단에 새 결과 알림이 표시됩니다.</div>"
-        '<h3>극한 탐색 (Optuna, 포화까지)</h3>'
-        '<p class="note">탐색 하나는 대상 하나의 PatchTST 설정을 여러 개 함께 바꿔 가며 trial 150개를 학습합니다 '
-        "(성적이 낮은 trial은 도중에 끊음, GPU 4장). 쓰는 순서: <b>① 넣기</b> 아래 '아직 넣지 않은 탐색'을 펼쳐 체크하고 "
-        "대기열에 넣기, <b>② 지켜보기</b> 대기열에서 순서와 예상 시각 확인(먼저 실행, 취소, 멈추기), "
-        "<b>③ 확정</b> 끝난 탐색은 '상위 5개 확정'으로 seed 3개 재학습. 결과는 누적 기록의 지금 설정과 비교합니다.</p>"
-        '<div id="lab-hpo"><p class="sub">읽는 중…</p></div>'
-        '<div id="lab-new"><h3>새 실험 등록 (하이퍼파라미터 조합)</h3>'
-        '<p class="note">칸에 값을 쉼표로 여러 개 넣으면(예: <code>8, 32</code>) 가능한 조합을 모두 만듭니다. '
-        "<b>빠른 설정</b>의 \"탐색용\"은 대표 대상 · seed 2개 · 짧은 학습, \"정식 학습\"은 모든 대상 · seed 3개 · 실험 기본 "
-        "학습량으로 채웁니다. window 길이를 여러 개 넣으면 window별로 실험이 하나씩 대기열에 들어갑니다.</p>"
-        '<div id="lab-form" class="lab-form"></div><div id="lab-preview"></div>'
-        '<details class="more lab-file" id="lab-file"><summary><b>실험 계획 파일(.md)로 일괄 등록</b> (여러 차수를 '
-        "한 번에 대기열에)</summary>"
-        '<p class="note">차수마다 <code>### 15차: …</code> 제목 아래에 <code>| 순서 | 칸 | 입력 |</code> 표(위 양식의 칸 이름 그대로)를 '
-        "적은 마크다운 파일을 올리거나 내용을 붙여 넣으세요. <b>기준 실험</b> 줄이 있는 표만 실험으로 읽고, 나머지 글과 표는 "
-        "건너뜁니다. GPU 칸에 번호가 없으면 위 양식에서 고른 GPU를 씁니다. 미리보기에서 차수별 작업 수와 문제를 확인한 뒤 "
-        "등록하면 파일에 적힌 순서대로 대기열에 들어갑니다.</p>"
-        '<div class="lab-row"><input type="file" id="lab-file-input" accept=".md,.markdown,.txt">'
-        '<button type="button" class="pl-btn" id="lab-file-plan">미리보기</button>'
-        '<button type="button" class="pl-btn pl-main" id="lab-file-run" disabled>▶ 모두 대기열에 넣기</button></div>'
-        '<textarea id="lab-file-text" rows="6" placeholder="### 15차: …&#10;| 순서 | 칸 | 입력 |&#10;|---|---|---|&#10;'
-        '| 1 | 기준 실험 | g1_forecast_params |&#10;…"></textarea>'
-        '<div id="lab-file-preview"></div></details></div>'
-        '<h3>진행 상황</h3><div id="lab-queue"></div></div>'
-        "<h3>탐색 결과 (설정별 영향)</h3>"
-        f'<div id="lab-explore">{explore_html(ledger)}</div>'
-        "<h3>모델 선정 단계별 현황</h3>"
-        f'<div id="lab-first">{first_html(ledger)}</div>'
-    )
 
 
 LAB_CSS = """
@@ -658,103 +610,46 @@ table.lab-first th{white-space:nowrap} table.lab-first td:nth-child(n+3){white-s
 
 LAB_JS = r"""
 (function(){
-const sec=document.getElementById('lab'); if(!sec) return;
-if(!/^https?:$/.test(location.protocol)) return;
+// 실험 넣기 · 대기열 → 직접 고르기: 직접 설정 (고급) and 실험 파일 (.md · .yaml). Requests wait 10 s for 되돌리기.
+const form=document.getElementById('lab-form');if(!form)return;
+if(!/^https?:$/.test(location.protocol))return;
 const HDR={'X-Requested-With':'ald-lab'};
-const get=p=>fetch(p,{headers:HDR}).then(r=>{if(!r.ok)throw r;return r.headers.get('content-type').includes('json')?r.json():r.text();});
+const get=p=>fetch(p,{headers:HDR}).then(r=>{if(!r.ok)throw r;return r.json();});
 const post=(p,b)=>fetch(p,{method:'POST',headers:Object.assign({'Content-Type':'application/json'},HDR),body:JSON.stringify(b)})
-  .then(r=>r.json());
+  .then(r=>r.json()).catch(e=>({error:String(e)}));
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let M=null,F=null,timer=null,built=null;
-// a bar on top when the server rebuilt the report after this page was opened
-function watchBuild(){get('/api/status').then(s=>{if(built===null){built=s.built_at;return;}
-  if(s.built_at>built&&!$('newbar')){const bar=document.createElement('div');bar.id='newbar';bar.className='newbar';
-    bar.innerHTML='새 결과가 반영됐습니다 <button type="button">새로고침</button>';bar.querySelector('button').onclick=()=>location.reload();
-    (document.querySelector('.content')||document.body).prepend(bar);}}).catch(()=>{});}
-watchBuild();setInterval(watchBuild,20000);
-get('/api/meta').then(meta=>{M=meta;$('lab-offline').hidden=true;$('lab-live').hidden=false;
-  if(!M.run_enabled){$('lab-readonly').hidden=false;$('lab-new').hidden=true;}
-  else{pickBase(M.default_base);wireFile();
-    if(!location.hash){const b=document.querySelector("nav button[data-tab='lab']");if(b)b.click();}}
-  queue();setInterval(queue,5000);first();setInterval(first,20000);hpo();setInterval(hpo,10000);}).catch(()=>{});
-// 극한 탐색: study table, queue the checked studies, current-setting trial, top settings again with seeds
-// two clicks instead of a browser dialog (a page can block dialogs): the first click arms the button for 5 s and
-// pauses the refresh, the second one acts
-let HPO_HOLD=0;
-let PICKS=[];  // checked studies in the order they were clicked: the queue takes them in that order
-// One refresh at a time: on a slow server two overlapping refreshes used to tidy PICKS against the checked state of
-// the moment each was asked for, so boxes clicked in between kept their check but lost their number (12-14).
-let HPO_BUSY=false,HPO_AGAIN=false;
-function arm(b,fn){if(b.classList.contains('armed')){b.classList.remove('armed');HPO_HOLD=0;fn();return;}
-  const text=b.textContent;b.classList.add('armed');b.textContent=b.dataset.arm;HPO_HOLD=Date.now()+5000;
-  setTimeout(()=>{if(b.classList.contains('armed')){b.classList.remove('armed');b.textContent=text;}},5000);}
-function hpo(){const box=$('lab-hpo');if(!box||Date.now()<HPO_HOLD)return;
-  if(HPO_BUSY){HPO_AGAIN=true;return;}  // the running refresh is followed by one more
-  HPO_BUSY=true;
-  get('/api/fragment/hpo').then(html=>{if(Date.now()<HPO_HOLD)return;
-    // the state when the new table arrives (not when it was asked for): clicks made while waiting stay
-    const keep=new Set([...box.querySelectorAll('.lab-hpo-pick:checked')].map(i=>i.value));
-    const msgs={};box.querySelectorAll('[id] > .lab-msg').forEach(m=>{msgs[m.parentElement.id]=m.textContent;});
-    const sc=box.querySelector('.lab-hpo-scroll'),top=sc?sc.scrollTop:0,left=sc?sc.scrollLeft:0;
-    const open=new Set([...box.querySelectorAll('details[data-key][open]')].map(d=>d.dataset.key));
-    box.innerHTML=html;box.querySelectorAll('.lab-hpo-pick').forEach(i=>{if(keep.has(i.value))i.checked=true;});
-    box.querySelectorAll('details[data-key]').forEach(d=>{if(open.has(d.dataset.key))d.open=true;});
-    const sc2=box.querySelector('.lab-hpo-scroll');if(sc2){sc2.scrollTop=top;sc2.scrollLeft=left;}
-    const mark=()=>box.querySelectorAll('.lab-hpo-pick').forEach(i=>{let s=i.parentElement.querySelector('.lab-pick-n');
-      if(!s){s=document.createElement('span');s.className='lab-pick-n sub';i.after(s);}const n=PICKS.indexOf(i.value);s.textContent=n<0?'':' '+(n+1);});
-    PICKS=PICKS.filter(n=>keep.has(n));mark();
-    box.querySelectorAll('.lab-hpo-pick').forEach(i=>i.onchange=()=>{PICKS=PICKS.filter(n=>n!==i.value);if(i.checked)PICKS.push(i.value);mark();});
-    box.querySelectorAll('[id] > .lab-msg').forEach(m=>{if(msgs[m.parentElement.id])m.textContent=msgs[m.parentElement.id];});
-    const say=t=>{const x=box.querySelector('#lab-hpo-actions .lab-msg');if(x)x.textContent=t;};
-    const gpus=()=>F?[...F.gpus].sort().join(',')||'cpu':'auto';
-    const done=(b,text)=>r=>{say(r.error?'오류: '+r.error:text);if(b)b.disabled=false;queue();hpo();};
-    const sub=box.querySelector('[data-hpo-submit]');if(sub)sub.onclick=()=>{const checked=[...box.querySelectorAll('.lab-hpo-pick:checked')].map(i=>i.value);
-      const names=[...PICKS.filter(n=>checked.includes(n)),...checked.filter(n=>!PICKS.includes(n))];
-      if(!names.length){say('넣을 탐색을 하나 이상 체크하세요 (아래 "아직 넣지 않은 탐색"을 펼치면 보입니다)');return;}
-      arm(sub,()=>{sub.disabled=true;say('대기열에 넣는 중…');post('/api/hpo/submit',{names:names,gpus:gpus(),report:false}).then(r=>{if(!r.error)PICKS=[];done(sub,'체크한 순서대로 대기열에 넣었습니다: '+names.join(', '))(r);});});};
-    box.querySelectorAll('[data-hpo-top]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
-      post('/api/hpo/top',{name:b.dataset.hpoTop,k:5,seeds:'42,43,44',gpus:gpus()}).then(done(null,b.dataset.hpoTop+': 상위 5개 확정을 대기열에 넣었습니다'));}));
-    const cvall=box.querySelector('[data-hpo-cv-all]');if(cvall)cvall.onclick=()=>arm(cvall,()=>{cvall.disabled=true;
-      post('/api/hpo/cvcheck_all',{gpus:gpus()}).then(r=>{const m=box.querySelector('#lab-hpo-cvall .lab-msg');
-        if(m)m.textContent=r.error?'오류: '+r.error:' 넣었습니다: '+r.studies.join(', ')+' (요청 '+r.ids.length+'건)';queue();hpo();});});
-    box.querySelectorAll('[data-hpo-cv]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
-      post('/api/hpo/cvcheck',{name:b.dataset.hpoCv,gpus:gpus()}).then(done(null,b.dataset.hpoCv+': 교차검증 확인을 대기열에 넣었습니다 (요청 10건)'));}));
-    box.querySelectorAll('[data-q-stop]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
-      post('/api/cancel',{id:b.dataset.qStop}).then(done(null,'멈추는 중입니다 (극한 탐색은 다시 넣으면 이어서 합니다)'));}));
-    box.querySelectorAll('[data-q-cancel]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
-      post('/api/cancel',{id:b.dataset.qCancel}).then(done(null,'취소했습니다'));}));
-    box.querySelectorAll('[data-q-next]').forEach(b=>b.onclick=()=>{b.disabled=true;
-      post('/api/queue/next',{id:b.dataset.qNext}).then(done(null,'다음 차례로 옮겼습니다'));});
-  }).catch(()=>{}).finally(()=>{HPO_BUSY=false;if(HPO_AGAIN){HPO_AGAIN=false;setTimeout(hpo,0);}});}
-// a whole plan file (markdown): preview every request, then queue them all in the order written
+const gpus=()=>window.opsGpus?window.opsGpus():'auto';
+const toast=(t,u,bad)=>{if(window.opsToast)window.opsToast(t,u,bad);else if(bad)alert(t);};
+let M=null,F=null,timer=null;
+get('/api/meta').then(meta=>{M=meta;if(!M.run_enabled)return;pickBase(M.default_base);wireFile();}).catch(()=>{});
+// a whole plan file (markdown, or experiment YAML): preview every request, then queue them all in the order written
 function planText(){return $('lab-file-text').value;}
-function fileBody(){return {text:planText(),gpus:F?[...F.gpus].sort().join(',')||'cpu':'auto'};}
 function wireFile(){if(!$('lab-file-input'))return;
   $('lab-file-input').onchange=e=>{const f=e.target.files[0];if(!f)return;f.text().then(t=>{$('lab-file-text').value=t;planFile();});};
   $('lab-file-plan').onclick=planFile;$('lab-file-text').oninput=()=>{$('lab-file-run').disabled=true;};
-  $('lab-file-run').onclick=()=>{const n=$('lab-file-run').dataset.n;if(!confirm('실험 '+n+'개를 파일 순서대로 대기열에 넣을까요?'))return;
-    $('lab-file-run').disabled=true;post('/api/submit-file',fileBody()).then(r=>{
-      $('lab-file-preview').insertAdjacentHTML('afterbegin',r.error?`<p class="lab-err">${esc(r.error)}</p>`:
-        `<p class="st good">${r.requests}개 실험을 대기열에 넣었습니다 (요청 ${r.ids.length}건). 아래 진행 상황에서 확인하세요.</p>`);queue();});};}
-function planFile(){if(!planText().trim())return;$('lab-file-preview').innerHTML='<p class="sub">읽는 중…</p>';
-  post('/api/plan-file',fileBody()).then(r=>{const box=$('lab-file-preview');
-    if(r.error){box.innerHTML=`<p class="lab-err">${esc(r.error)}</p>`;return;}
+  $('lab-file-run').onclick=()=>{const b=$('lab-file-run');b.disabled=true;
+    post('/api/submit-file',{text:planText(),gpus:gpus(),undo:true}).then(r=>{
+      if(r.error){toast('넣지 못했습니다: '+r.error,null,true);b.disabled=false;return;}
+      toast('실험 '+r.requests+'개를 파일 순서대로 넣었습니다 · 요청 '+r.ids.length+'건',{ids:r.ids});});};}
+function planFile(){if(!planText().trim())return;$('lab-file-preview').innerHTML='<p class="o-sub">읽는 중…</p>';
+  post('/api/plan-file',{text:planText(),gpus:gpus()}).then(r=>{const box=$('lab-file-preview'),run=$('lab-file-run');
+    if(r.error){box.innerHTML=`<p class="lab-err">${esc(r.error)}</p>`;run.disabled=true;return;}
     const items=r.items||[],ok=items.length>0&&items.every(i=>i.ok);
-    if(!items.length){box.innerHTML='<p class="lab-err">기준 실험 줄이 있는 표를 찾지 못했습니다.</p>';$('lab-file-run').disabled=true;return;}
-    box.innerHTML=`<div class="tw"><table class="lab-filelist"><tr><th>#</th><th>실험 (메모)</th><th>기준 실험</th><th>대상</th><th>작업</th><th>조합</th><th>실험 수</th><th>예상 시간</th><th>확인</th></tr>`
-      +items.map((i,n)=>`<tr><td>${n+1}</td><td><b>${esc(i.memo||i.title)}</b><div class="sub">${esc(i.title)}</div></td><td>${esc(i.base||'-')}</td>`
-        +`<td>${i.targets?i.targets+'개':'-'}</td><td>${i.ok?i.jobs+'개':'-'}</td><td>${i.ok?i.combos+'개':'-'}</td><td>${i.ok?i.experiments+'개':'-'}</td>`
-        +`<td>${i.ok?esc(i.estimate):'-'}</td><td>${i.ok?'<span class="st good">좋음</span>':'<span class="st bad">문제</span>'}`
-        +[...(i.problems||[]).map(p=>`<div class="lab-err">${esc(p)}</div>`),...(i.warnings||[]).map(w=>`<div class="lab-warn">⚠ ${esc(w)}</div>`),
-          ...(i.ignored&&i.ignored.length?[`<div class="sub">읽지 않은 칸: ${esc(i.ignored.join(', '))}</div>`]:[])].join('')+`</td></tr>`).join('')
-      +`</table></div><p class="sub">모두 합쳐 작업 ${r.jobs}개 · GPU 칸이 비어 있으면 위 양식의 GPU(${esc(fileBody().gpus)})</p>`;
-    $('lab-file-run').disabled=!ok;$('lab-file-run').dataset.n=items.length;
-    $('lab-file-run').textContent=ok?'▶ '+items.length+'개 모두 대기열에 넣기':'▶ 문제를 수정한 뒤 등록할 수 있습니다';}).catch(()=>{});}
+    if(!items.length){box.innerHTML='<p class="lab-err">기준 실험 줄이 있는 표(.md)나 실험 설정(.yaml)을 찾지 못했습니다.</p>';run.disabled=true;return;}
+    box.innerHTML=`<div class="tw"><table class="o-tab lab-filelist"><tr><th>#</th><th>실험 (메모)</th><th>기준</th><th class="num">대상</th>`
+      +`<th class="num">작업</th><th>예상 시간</th><th>확인</th></tr>`
+      +items.map((i,k)=>`<tr><td>${k+1}</td><td><b>${esc(i.memo||i.title)}</b><div class="o-sub">${esc(i.title)}</div></td><td>${esc(i.base||'-')}</td>`
+        +`<td class="num">${i.targets?i.targets+'개':'-'}</td><td class="num">${i.ok?i.jobs+'개':'-'}</td><td>${i.ok?esc(i.estimate):'-'}</td>`
+        +`<td>${i.ok?'<span class="o-st good"><i></i>좋음</span>':'<span class="o-st bad"><i></i>문제</span>'}`
+        +[...(i.problems||[]).map(p=>`<div class="lab-err">${esc(p)}</div>`),...(i.warnings||[]).map(w=>`<div class="lab-warn">${esc(w)}</div>`),
+          ...(i.ignored&&i.ignored.length?[`<div class="o-sub">읽지 않은 칸: ${esc(i.ignored.join(', '))}</div>`]:[])].join('')+`</td></tr>`).join('')
+      +`</table></div><p class="o-sub">모두 합쳐 작업 ${r.jobs}개 · GPU 칸이 비어 있으면 위쪽 '새 실험 GPU' (${esc(gpus())})</p>`;
+    run.disabled=!ok;run.textContent=ok?items.length+'개 모두 넣기':'문제를 고친 뒤 넣을 수 있습니다';}).catch(()=>{});}
 function base(){return M.bases.find(b=>b.name===F.base);}
 function pickBase(name){const b=M.bases.find(x=>x.name===name)||M.bases[0];
   F={base:b.name,targets:new Set(b.targets),models:{},search:0,input_sets:new Set(b.input_sets),seeds:b.seeds.join(', '),
-     windows:b.window?String(b.window):'',train:Object.assign({},b.train),gpus:new Set(M.gpus),smoke:false,report:true,memo:''};
+     windows:b.window?String(b.window):'',train:Object.assign({},b.train),smoke:false,report:true,memo:''};
   const first=M.models_by_task[b.task].includes('patchtst')?['patchtst']:[M.models_by_task[b.task][0]];
   first.forEach(m=>addModel(m));render();}
 function preset(kind){const b=base(),ex=M.explore[b.task];
@@ -764,26 +659,26 @@ function preset(kind){const b=base(),ex=M.explore[b.task];
   F.search=0;render();}
 function addModel(m){const b=base(),d=(b.defaults[m]||{});F.models[m]={};
   (M.space[b.task][m]||[]).forEach(p=>{F.models[m][p.key]=(d[p.key]||[p.default]).join(', ');});}
-function chips(name,items,set,label){return `<div class="lab-chips" data-chips="${name}">`+items.map(([v,t])=>
+function chips(name,items,set){return `<div class="lab-chips" data-chips="${name}">`+items.map(([v,t])=>
   `<button type="button" class="lab-chip${set.has(v)?' on':''}" data-v="${esc(v)}">${esc(t||v)}</button>`).join('')+'</div>';}
 function count(text){return String(text||'').replace(/;/g,',').split(',').filter(x=>x.trim()).length;}
 function badge(n){return n>1?`<span class="lab-n">값 ${n}개</span>`:'';}
 function render(){const b=base(),task=b.task;
   const bases=M.bases.map(x=>`<option value="${esc(x.name)}"${x.name===b.name?' selected':''}>${esc(x.name)} (${esc(M.task_names[x.task])}, 대상 ${x.targets.length}개)</option>`).join('');
-  let h=`<div class="lab-row"><label>기준 실험 <select id="lab-base">${bases}</select></label><span class="sub">${esc(b.description)}</span></div>`;
+  let h=`<div class="lab-row"><label>기준 실험 <select id="lab-base">${bases}</select></label><span class="o-sub">${esc(b.description)}</span></div>`;
   if(M.explore[task])h+=`<div class="lab-row"><label>빠른 설정</label><button type="button" class="lab-preset" data-preset="explore">탐색용: 대표 대상 ${M.explore[task].targets.length}개 · seed ${M.explore_seeds.length}개 · 짧은 학습</button>`
     +`<button type="button" class="lab-preset" data-preset="full">정식 학습: 대상 전체 · seed ${M.full_seeds.length}개 · 기본 학습량</button></div>`;
   h+=`<div class="lab-row"><label>대상</label>${chips('targets',b.targets.map(t=>[t,t]),F.targets)}`
     +`<button type="button" class="lab-chip" id="lab-all">전체 선택/해제</button></div>`;
   h+=`<div class="lab-row"><label>모델</label>${chips('models',M.models_by_task[task].map(m=>[m,M.model_names[m]]),new Set(Object.keys(F.models)))}`
-    +`<span class="sub">기준선(${esc(M.baselines[task])})은 자동으로 함께 학습합니다</span></div>`;
+    +`<span class="o-sub">기준선(${esc(M.baselines[task])})은 자동으로 함께 학습합니다</span></div>`;
   Object.keys(F.models).forEach(m=>{const space=M.space[task][m]||[];
     h+=`<div class="lab-box"><h4>${esc(M.model_names[m])} 하이퍼파라미터</h4>`+(space.length?
       `<div class="tw"><table class="lab-params"><tr><th>설정</th><th>값 (쉼표로 여러 개 = 조합)</th><th></th><th>기본값 · 설명</th></tr>`+
       space.map(p=>`<tr><td>${esc(p.label)}</td><td><input type="text" data-m="${m}" data-k="${esc(p.key)}" value="${esc(F.models[m][p.key])}" placeholder="${p.kind==='int'||p.kind==='float'?'예: 8, 32':'예: '+esc((p.choices||[]).slice(0,2).join(', '))}"></td>`
         +`<td class="lab-cnt">${badge(count(F.models[m][p.key]))}</td>`
-        +`<td class="sub">기본 ${esc(p.default)}${p.choices.length?' · 고를 수 있는 값 '+esc(p.choices.join(', ')):''}${p.help?' · '+esc(p.help):''}</td></tr>`).join('')
-      +'</table></div>':'<p class="sub">정할 하이퍼파라미터가 없습니다 (자동 선택).</p>')+'</div>';});
+        +`<td class="o-sub">기본 ${esc(p.default)}${p.choices.length?' · 고를 수 있는 값 '+esc(p.choices.join(', ')):''}${p.help?' · '+esc(p.help):''}</td></tr>`).join('')
+      +'</table></div>':'<p class="o-sub">정할 하이퍼파라미터가 없습니다 (자동 선택).</p>')+'</div>';});
   h+=`<div class="lab-row"><label>조합 방식 <select id="lab-search"><option value="0"${F.search?'':' selected'}>모든 조합</option>`
     +[4,8,16,24,32,48].map(n=>`<option value="${n}"${F.search==n?' selected':''}>무작위 ${n}개</option>`).join('')+`</select></label>`
     +(task!=='thickness'?`<label>window 길이(초) <input type="text" id="lab-windows" value="${esc(F.windows)}" size="10"></label>`:'')
@@ -792,11 +687,10 @@ function render(){const b=base(),task=b.task;
   if(task!=='thickness')h+=`<div class="lab-row">`+M.train_fields.map(p=>p.choices.length?
       `<label>${esc(p.label)} <select data-train="${p.key}">${p.choices.map(c=>`<option${String(F.train[p.key]??p.default)===c?' selected':''}>${c}</option>`).join('')}</select></label>`:
       `<label>${esc(p.label)} <input type="number" data-train="${p.key}" value="${esc(F.train[p.key]??p.default)}" style="width:96px"></label>`).join('')+'</div>';
-  h+=`<div class="lab-row"><label>GPU</label>${chips('gpus',M.gpus.map(g=>[g,'GPU '+g]),F.gpus)}<span class="sub">비우면 CPU · 다른 계정이 쓰는 GPU는 빼세요(nvidia-smi)</span>`
-    +`<label><input type="checkbox" id="lab-smoke"${F.smoke?' checked':''}> 빠른 확인(smoke)</label>`
-    +`<label><input type="checkbox" id="lab-report"${F.report?' checked':''}> 완료 후 보고서 파일 갱신</label></div>`;
+  h+=`<div class="lab-row"><label><input type="checkbox" id="lab-smoke"${F.smoke?' checked':''}> 빠른 확인(smoke)</label>`
+    +`<label><input type="checkbox" id="lab-report"${F.report?' checked':''}> 끝나면 보고서 파일 갱신</label></div>`;
   h+=`<div class="lab-row"><label style="flex:1">메모 <input type="text" id="lab-memo" value="${esc(F.memo)}" style="flex:1;min-width:240px" placeholder="예: 1차 patch·d_model·학습률 (탐색 결과가 이 이름으로 묶임)"></label>`
-    +`<button type="button" class="pl-btn pl-main" id="lab-run">▶ 대기열에 넣고 학습</button></div>`;
+    +`<button type="button" class="o-btn pri" id="lab-run">넣기</button></div>`;
   $('lab-form').innerHTML=h;wire();plan();}
 function wire(){const f=$('lab-form');
   $('lab-base').onchange=e=>pickBase(e.target.value);
@@ -816,34 +710,18 @@ function wire(){const f=$('lab-form');
   $('lab-memo').oninput=e=>{F.memo=e.target.value;};
   $('lab-run').onclick=run;}
 function body(){return {base:F.base,targets:[...F.targets],models:F.models,search_trials:F.search,input_sets:[...F.input_sets],
-  seeds:F.seeds,windows:F.windows,train:F.train,memo:F.memo,gpus:[...F.gpus].sort().join(',')||'cpu',smoke:F.smoke,report:F.report};}
+  seeds:F.seeds,windows:F.windows,train:F.train,memo:F.memo,gpus:gpus(),smoke:F.smoke,report:F.report};}
 function plan(){clearTimeout(timer);timer=setTimeout(()=>post('/api/plan',body()).then(showPlan),350);}
 function showPlan(r){const p=$('lab-preview');F.ok=!r.error;$('lab-run').disabled=!F.ok;
   if(r.error){p.innerHTML=`<p class="lab-err">설정을 확인하세요: ${esc(r.error)}</p>`;return;}
   p.innerHTML=`<div class="tiles">`+[['작업 수',r.jobs+'개','대상 × (기준선 + 조합 × seed), 입력 세트·window별'],['조합',r.combos+'개',F.search?`모델마다 무작위 ${F.search}개까지 (가능한 조합이 적으면 전부)`:'가능한 조합 모두'],
     ['실험',r.experiments+'개','window마다 하나'],['예상 시간',r.estimate,r.estimate_basis||'']].map(t=>
     `<div class="tile"><div class="tl">${t[0]}</div><div class="tv">${esc(t[1])}</div><div class="tn">${esc(t[2])}</div></div>`).join('')+'</div>'
-    +(r.warnings||[]).map(w=>`<p class="lab-warn">⚠ ${esc(w)}</p>`).join('')
+    +(r.warnings||[]).map(w=>`<p class="lab-warn">${esc(w)}</p>`).join('')
     +`<details class="more"><summary>실험 YAML</summary><pre class="code">${esc(r.yaml)}</pre></details>`;}
-function run(){if(!F.ok)return;$('lab-run').disabled=true;post('/api/submit',body()).then(r=>{
-  $('lab-preview').insertAdjacentHTML('afterbegin',r.error?`<p class="lab-err">${esc(r.error)}</p>`:
-    `<p class="st good">대기열에 넣었습니다: ${r.ids.map(esc).join(', ')} . 아래 진행 상황에서 확인하세요.</p>`);
-  $('lab-run').disabled=false;queue();});}
-function queue(){if(Date.now()<HPO_HOLD)return;get('/api/fragment/queue').then(html=>{const q=$('lab-queue');const open=[...q.querySelectorAll('details[open]')].map(d=>d.dataset.log);
-  const old=q.querySelector('.lab-reqs'),top=old?old.scrollTop:0;
-  q.innerHTML=html;const box=q.querySelector('.lab-reqs');if(box)box.scrollTop=top;q.querySelectorAll('[data-cancel]').forEach(b=>{b.dataset.arm='한 번 더 누르면 취소합니다';b.onclick=()=>arm(b,()=>post('/api/cancel',{id:b.dataset.cancel}).then(()=>{queue();hpo();}));});
-  q.querySelectorAll('[data-hide]').forEach(b=>b.onclick=()=>{if(confirm('이 요청을 진행 상황 목록에서 지울까요? 결과는 누적 기록과 탐색 결과에 남습니다.'))
-    post('/api/hide',{id:b.dataset.hide}).then(r=>{if(r.error)alert(r.error);queue();});});
-  q.querySelectorAll('[data-hide-all]').forEach(b=>b.onclick=()=>{if(confirm('끝난 요청 '+b.dataset.hideAll+'건(완료·실패·취소)을 목록에서 지울까요? 결과는 누적 기록과 탐색 결과에 남습니다.'))
-    post('/api/hide-finished',{}).then(r=>{if(r.error)alert(r.error);queue();});});
-  q.querySelectorAll('details[data-log]').forEach(d=>{const load=()=>get('/api/log?id='+encodeURIComponent(d.dataset.log)).then(t=>{d.querySelector('pre').textContent=t||'(아직 없음)';});
-    d.ontoggle=()=>{if(d.open)load();}; if(open.includes(d.dataset.log)){d.open=true;load();}});}).catch(()=>{});}
-function first(){get('/api/fragment/explore').then(html=>{const x=$('lab-explore'),sel=x.querySelector('tr.on[data-xsel]');
-  const key=sel&&sel.dataset.xsel;x.innerHTML=html;const row=key&&x.querySelector('tr[data-xsel="'+key+'"]');if(row)row.click();}).catch(()=>{});
-  get('/api/fragment/first').then(html=>{const box=$('lab-first');box.innerHTML=html;
-  box.querySelectorAll('.lab-actions').forEach(a=>a.querySelectorAll('[data-stage]').forEach(b=>b.onclick=()=>{
-    const msg=a.querySelector('.lab-msg');b.disabled=true;msg.textContent='대기열에 넣는 중…';
-    post('/api/stage'+b.dataset.stage,{task:a.dataset.task,k:+a.querySelector('.lab-k').value,seeds:a.querySelector('.lab-stage-seeds').value,
-      gpus:F?[...F.gpus].sort().join(',')||'cpu':'auto',report:true}).then(r=>{msg.textContent=r.error?('오류: '+r.error):('대기열에 넣었습니다: '+r.ids.join(', '));b.disabled=false;queue();});}));}).catch(()=>{});}
+function run(){if(!F.ok)return;const b=$('lab-run');b.disabled=true;post('/api/submit',Object.assign(body(),{undo:true})).then(r=>{
+  b.disabled=false;
+  if(r.error){toast('넣지 못했습니다: '+r.error,null,true);return;}
+  toast('대기열에 넣었습니다 · 요청 '+r.ids.length+'건 (오른쪽 대기열)',{ids:r.ids});});}
 })();
 """

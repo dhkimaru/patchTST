@@ -160,9 +160,15 @@ def test_report_is_self_contained(lab, tmp_path):  # noqa: F811
     assert 'id="pl-data"' not in bare and 'data-tab="demo"' not in bare  # nothing to replay: no empty tab
     public = render.render(smoke_free, examples=False, public=True)  # the view-only dashboard
     assert "보기 전용" in public and str(paths.work_root) not in public and "코드 " not in public.split('<div class="content">')[0]
+    assert ' class="o-ro"' in public.split("<head>")[0] and ' class="o-ro"' not in bare.split("<head>")[0]  # no buttons
     side = bare.split('<div class="content">')[0]  # left sidebar: tabs grouped, every tab still reachable
-    assert 'class="side"' in side and ">데이터<" in side and ">하이퍼파라미터<" in side
+    assert 'class="side"' in side and ">실험 운영<" in side and ">보고서 (읽기)<" in side and ">데이터 (In · Out)<" in side
+    assert side.index('data-tab="ops-progress"') < side.index('data-tab="summary"')  # 실험 운영 first, opens first
+    assert 'data-badge="decide"' in side and 'data-badge="launch"' in side and 'data-crumb="실험 운영 › "' in side
     assert side.count("data-tab=") == bare.count("<section id=")
+    for key in ("ops-progress", "ops-decide", "ops-launch", "ops-search", "ops-records"):  # 실험 운영 screens
+        assert f'<section id="{key}" class="ops">' in bare, key
+    assert 'id="o-crumb"' in bare and 'id="o-toast"' in bare and 'id="lab-form"' in bare
 
 
 def test_history_topics_use_final_test(lab, tmp_path):  # noqa: F811

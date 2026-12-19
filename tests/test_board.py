@@ -1,0 +1,188 @@
+"""운영 보드 (no torch): decisions and their undo, the page-wide GPU setting, whether a proposal can be queued and
+how long it takes, study outcomes, the queue's undo window, reordering and taking requests out, schedule lines."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from ald_lab import board, launch
+
+
+def test_withdraw_takes_back_only_the_latest_decision(tmp_path):
+    board.add_decision(tmp_path, "adopt", "a", text="좋음")
+    board.add_decision(tmp_path, "recheck", "a")
+    board.add_decision(tmp_path, "withdraw", "a")  # 되돌리기 right after the re-check
+    log = board.decision_log(tmp_path)
+    assert board.current_decisions(log)["a"]["kind"] == "adopt"  # the adoption made before stays
+    board.add_decision(tmp_path, "report", "report:r1", text="메모", requests=3)
+    assert board.confirmed_reports(board.decision_log(tmp_path))["r1"]["requests"] == 3
+    board.add_decision(tmp_path, "withdraw", "report:r1")
+    log = board.decision_log(tmp_path)
+    assert "r1" not in board.confirmed_reports(log)
+    assert [e["text"] for e in board.notes(log)] == ["좋음"]  # a memo taken back with its report leaves too
+    with pytest.raises(ValueError):
+        board.add_decision(tmp_path, "note", "x", text=" ")
+    with pytest.raises(ValueError):
+        board.add_decision(tmp_path, "maybe", "x")
+    (tmp_path / "lab" / "decisions.jsonl").open("a", encoding="utf-8").write("{broken\n")
+    assert len(board.decision_log(tmp_path)) == len(log)  # a damaged line is skipped
+
+
+def test_page_wide_gpu_setting(tmp_path):
+    assert board.read_settings(tmp_path) == {}
+    assert board.write_settings(tmp_path, gpus="0,2")["gpus"] == "0,2"
+    assert board.read_settings(tmp_path)["gpus"] == "0,2"
+    with pytest.raises(ValueError):
+        board.write_settings(tmp_path, gpus="0;rm -rf")
+
+
+def _row(name, **extra):
+    row = {"name": name, "target": "MFCMon_NH3", "task": "virtual_sensor", "base": "g1_vs_cycleonly", "state": "done",
+           "objective": "mae", "model": "patchtst", "budget": 150, "finished": 150, "followups": [],
+           "record": {"mean": 1.0, "fit_minutes": 6.0, "sd_pct": 3.0}, "top": None, "cv": None}
+    row.update(extra)
+    return row
+
+
+def test_proposals_know_whether_and_how_long():
+    rows = [_row("gain", top={"mean": 0.8, "label": "gain_r1", "seeds": 3, "settings": 5}),
+            _row("fresh", state="new", finished=0, record=None, progress={"per_trial_min": 2.0}),
+            _row("untopped"), _row("busy", state="running", finished=12)]
+    views = board.study_views(rows, [], {})
+    ctx = board.proposal_context(views, [], [])
+    state = board.proposal_state({"action": {"kind": "cv_check", "studies": "confirmed"}}, ctx)
+    assert state["ok"] and state["names"] == ["gain"] and state["requests"] == 10 and state["minutes"] == 60.0
+    assert board.proposal_state({"action": {"kind": "studies", "names": ["fresh", "busy"]}}, ctx)["minutes"] == 300.0
+    assert board.proposal_state({"action": {"kind": "studies", "names": ["busy"]}}, ctx)["status"] == "실행 중 12 / 150"
+    top = board.proposal_state({"action": {"kind": "top", "names": ["untopped", "gain"]}, "hours": 2}, ctx)
+    assert top["names"] == ["untopped"] and top["requests"] == 5 and top["minutes"] == 120.0
+    assert board.proposal_state({"after": "adopt", "action": {"kind": "experiments", "names": ["x"]}}, ctx)["status"] == "채택 뒤"
+    assert board.proposal_state({"status": "다음 보고에서"}, ctx) == {**board.proposal_state({}, ctx), "status": "다음 보고에서"}
+    waiting = [{"id": "q1", "name": "gain_cv1_cur", "status": "queued", "created": "2026-12-19T10:00:00"}]
+    ctx = board.proposal_context(views, waiting, [{"kind": "adopt", "target": "gain"}])
+    state = board.proposal_state({"action": {"kind": "cv_check", "studies": "confirmed"}}, ctx)
+    assert not state["ok"] and state["status"] == "대기열에 있음 · 1개"
+    assert board.proposal_state({"after": "adopt", "action": {"kind": "experiments", "names": ["x"]}, "hours": 1},
+                                ctx)["ok"]  # after any adoption
+    assert board.hours_text(None) == "시간 모름" and board.hours_text(45) == "약 45분" and board.hours_text(600) == "약 10시간"
+
+
+def test_outcomes_follow_the_evidence():
+    record = {"mean": 1.0, "sd_pct": 3.0}
+    assert board.outcome(_row("a", top={"mean": 0.7}))["text"] == "확정 -30.0%"
+    assert board.outcome(_row("a", top={"mean": 1.01}))["cls"] == "none"
+    folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9, "change_pct": -10.0 if i < 5 else 2.0} for i in range(1, 6)]
+    assert board.outcome(_row("a", top={"mean": 0.7}, cv={"folds": folds}))["text"] == "교차검증 4/5 · 채택 권장"
+    assert board.outcome(_row("a", top={"mean": 0.7}), decision={"kind": "adopt"})["text"] == "채택 -30.0%"
+    again = _row("a", top={"mean": 0.7}, followups=[{"kind": "교차검증 확인", "status": "queued"}])
+    assert board.outcome(again, decision={"kind": "recheck"})["text"] == "다시 확인 대기"
+    auto = _row("a", record=record, top=None, auto={"gain_pct": 4.0, "need_pct": 6.0, "queued": False})
+    assert board.outcome(auto)["text"] == "판단 불가 · 편차 3%"
+    assert board.outcome(_row("a", state="running", finished=3))["cls"] == "run"
+
+
+def test_queue_undo_window_reorder_and_take_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch, "ensure_worker", lambda work_root: False)
+    doc = {"name": "e1", "task": "forecast", "targets": ["VG11"], "models": ["ridge"]}
+    a = launch.submit(tmp_path, doc, gpus="cpu", hold_seconds=10)
+    b = launch.submit(tmp_path, {**doc, "name": "e2"}, gpus="cpu")
+    c = launch.submit(tmp_path, {**doc, "name": "e3"}, gpus="cpu")
+    assert launch.held_seconds(a) > 5 and launch.held_seconds(b) == 0
+    held: list[float] = []
+    assert launch._next(tmp_path, held).name == b["id"] and 5 < held[0] <= 10  # a waits out its undo window
+    previous = launch.move_group_to_front(tmp_path, [c["id"]])
+    assert launch._next(tmp_path).name == c["id"]
+    assert launch.set_priorities(tmp_path, previous) == 1 and launch._next(tmp_path).name == b["id"]
+    assert launch.remove(tmp_path, [b["id"]]) == [b["id"]] and launch._next(tmp_path).name == c["id"]
+    assert launch.restore(tmp_path, [b["id"]]) == [b["id"]] and launch._next(tmp_path).name == b["id"]
+    out = launch.undo(tmp_path, [a["id"], "20990101-000000-00000"])
+    assert out == {"undone": [a["id"]], "late": ["20990101-000000-00000"]}
+    assert a["id"] not in [q["id"] for q in launch.list_requests(tmp_path)]
+    assert next(q for q in launch.list_requests(tmp_path, include_hidden=True) if q["id"] == a["id"])["undone"]
+    with pytest.raises(launch.LaunchError):
+        launch.remove(tmp_path, ["../elsewhere"])
+
+
+def test_schedule_lines_and_idle_time():
+    from ald_lab.report import ops
+
+    now = datetime(2026, 12, 19, 23, 0)
+    views = board.study_views([_row("s1"), _row("s2", state="queued", finished=0)], [], {})
+    requests = [
+        {"id": "1", "name": "s1", "kind": "hpo", "status": "done", "started": "2026-12-19T08:00:00",
+         "finished": "2026-12-19T14:00:00", "created": "2026-12-19T08:00:00"},
+        {"id": "2", "name": "s1_top5", "kind": "experiment", "status": "done", "started": "2026-12-19T14:00:00",
+         "finished": "2026-12-19T15:00:00", "created": "2026-12-19T08:00:00"},
+        {"id": "3", "name": "s2", "kind": "hpo", "status": "queued", "created": "2026-12-19T09:00:00"},
+    ]
+    plan = [{"id": "3", "status": "queued", "kind": "극한 탐색", "study": "s2", "start_at": "2026-12-19T23:00:00",
+             "end_at": "2026-12-20T05:00:00", "progress": (0, 150)}]
+    lines = board.schedule(views, requests, plan, now)
+    assert [ln["name"] for ln in lines] == ["s1", "s2"] and [s["role"] for s in lines[0]["spans"]] == ["search", "confirm"]
+    hours, gaps = ops.idle_gaps(requests, now - timedelta(hours=16), now)
+    assert round(hours, 1) == 8.0 and gaps == [(datetime(2026, 12, 19, 15, 0), now)]  # counted from the first run
+
+
+def test_adoption_card_lists_the_settings_that_change():
+    from ald_lab.report import ops
+
+    view = {"ranked": [{"number": 3, "params": {"d_model": 128}},
+                       {"number": 7, "params": {"d_model": 64, "train.lr": 0.001, "patch_seconds": 4, "stride_ratio": 0.5,
+                                                "norm": "layer", "train.patience": 9}}],
+            "top": {"label": "x_r2"},  # the confirmation's best was the 2nd best trial
+            "reference_params": {"d_model": 32, "train.lr": 0.001, "patch_seconds": 4, "stride_seconds": 2, "norm": "batch"}}
+    changed, same, number = ops.settings_diff(view)
+    assert number == 7 and changed == [("norm", "batch", "layer"), ("d_model", 32, 64)]
+    assert ("stride_seconds", 2.0) in same and ("train.lr", 0.001) in same
+    assert ops.change_words("norm", "batch", "layer") == "배치 통계 대신 시점마다 정규화"
+    assert ops.change_words("d_model", 32, 64) == "표현 폭이 넓어짐" and ops._value("window.context_seconds", 192) == "192초"
+
+
+def test_a_rechecked_study_comes_back_once_its_check_ends():
+    """다시 확인 sends a study away until its seed 45 · 46 requests end; then 채택 or 보류 is asked again, without a
+    second 다시 확인."""
+
+    from ald_lab.report import ops
+
+    folds = [{"fold": f"cv{k}", "current": 1.0, "best": 0.9, "change_pct": -10.0} for k in range(1, 6)]
+    base = {"name": "s1", "kind": "cycle", "title": "s1", "cv": {"folds": folds}, "followups": []}
+    assert ops.adoption_ready({"views": [base]}) == [base]
+    assert ops.adoption_ready({"views": [dict(base, decision={"kind": "adopt"})]}) == []
+    away = dict(base, decision={"kind": "recheck"}, followups=[{"kind": "교차검증 확인", "status": "queued"}])
+    assert ops.adoption_ready({"views": [away]}) == []
+    back = dict(base, decision={"kind": "recheck"})
+    assert ops.adoption_ready({"views": [back]}) == [back]
+    assert ops.rechecked(back) and not ops.rechecked(base)
+    assert ops.adoption_ready({"views": [dict(base, folds=None, cv={"folds": folds[:4]})]}) == []  # 4 of 5 folds
+
+
+def test_charts_merge_touching_blocks_and_keep_top_labels_apart():
+    from ald_lab.report import opscharts as oc
+
+    t = datetime(2026, 12, 20, 8, 0)
+    blocks = [{"start": t + timedelta(minutes=3 * i), "end": t + timedelta(minutes=3 * i + 3), "cls": "o-cv",
+               "state": "queued"} for i in range(10)]  # one study's ten check requests
+    blocks.append({"start": t + timedelta(hours=3), "end": t + timedelta(hours=4), "cls": "o-cv", "state": "queued"})
+    merged = oc.merge_blocks(blocks)
+    assert len(merged) == 2 and merged[0]["end"] == t + timedelta(minutes=30)
+    now = datetime(2026, 12, 20, 0, 40)
+    row = {"label": "a", "blocks": [{"start": now - timedelta(hours=2), "end": now + timedelta(hours=1), "cls": "o-search",
+                                     "state": "running"}]}
+    svg = oc.lanes([row], now, now - timedelta(days=6), now + timedelta(days=1), empty_from=now + timedelta(hours=1))
+    assert "지금 12-20 00:40 · 01:40부터 대기열 비어 있음" in svg  # close together: one label, not two on top of each other
+
+
+def test_older_searches_and_their_verdicts():
+    """A search that ran before the queue kept requests is replaced by a queued re-search, and a finished search
+    without an automatic decision gets the same verdict rule (best trial against max(5%, 2 seed SD))."""
+
+    base = {"target": "VG11", "base": "b", "objective": "mae", "model": "patchtst"}
+    rows = [{**base, "name": "x1_a", "state": "done", "finished": 150}, {**base, "name": "x1r_a", "state": "running", "finished": 3}]
+    reqs = [{"id": "1", "name": "x1r_a", "kind": "hpo", "status": "running", "created": "2026-12-19T23:10:00"}]
+    assert board.superseded(rows, reqs) == {"x1_a": "x1r_a"} and board.superseded(rows, []) == {}
+    done = {"target": "T", "state": "done"}
+    assert board.outcome({**done, "record": {"mean": 1.0, "sd_pct": 27.0}, "best": 0.925})["text"] == "판단 불가 · 편차 27%"
+    assert board.outcome({**done, "record": {"mean": 1.0, "sd_pct": 1.0}, "best": 0.97})["text"] == "개선 작음 -3.0%"
+    assert board.outcome({**done, "record": {"mean": 1.0, "sd_pct": 1.0}, "best": 0.8})["text"] == "탐색 최고 -20.0% (확정 전)"

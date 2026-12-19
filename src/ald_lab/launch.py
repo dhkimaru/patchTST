@@ -16,6 +16,7 @@ import copy
 import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -41,6 +42,8 @@ INPUT_SET_NAMES = {
     "legacy_primary": "이전 프로젝트 37개", "A_all": "중요도 A 전체", "A_plus": "A 전체 + 압력계·APC·RF 매칭",
 }
 _LOCK_NAME = "worker.lock"
+HOLD_SECONDS = 10  # requests queued from the page wait this long before the worker may take them (되돌리기)
+_REQUEST_ID = re.compile(r"^[0-9A-Za-z_-]{6,80}$")
 
 
 @dataclass(frozen=True)
@@ -379,8 +382,10 @@ def update_request(folder: Path, **fields: Any) -> dict[str, Any]:
 
 
 def submit(work_root: Path, doc: dict[str, Any], *, gpus: str = "auto", smoke: bool = False, report: bool = False,
-           data_root: Path | None = None, n_jobs: int | None = None, source: str = "dashboard") -> dict[str, Any]:
-    """Put an experiment in the queue; returns the request record."""
+           data_root: Path | None = None, n_jobs: int | None = None, source: str = "dashboard",
+           hold_seconds: float = 0) -> dict[str, Any]:
+    """Put an experiment in the queue; returns the request record. ``hold_seconds``: the worker leaves it alone for
+    that long, so the page can take it back (:func:`undo`)."""
 
     work_root = Path(work_root)
     kind = "hpo" if is_study_doc(doc) else "experiment"
@@ -405,6 +410,7 @@ def submit(work_root: Path, doc: dict[str, Any], *, gpus: str = "auto", smoke: b
         "n_jobs": n_jobs, "gpus": gpus, "smoke": smoke, "report": report, "source": source,
         "work_root": str(work_root), "data_root": str(data_root) if data_root else None,
         "pid": None, "exp_dir": None, "returncode": None, "started": None, "finished": None,
+        "not_before": (now + timedelta(seconds=hold_seconds)).isoformat(timespec="seconds") if hold_seconds else None,
     }
     _write_json(folder / "request.json", record)
     return record
@@ -506,10 +512,111 @@ def move_to_front(work_root: Path, request_id: str) -> int:
     return priority
 
 
+def _request_folder(work_root: Path, request_id: str) -> Path:
+    """The folder of a request named by the page (an id, never a path)."""
+
+    if not _REQUEST_ID.match(str(request_id or "")):
+        raise LaunchError(f"없는 요청: {request_id}")
+    return queue_dir(Path(work_root)) / str(request_id)
+
+
+def move_group_to_front(work_root: Path, request_ids: list[str]) -> dict[str, int]:
+    """Make queued requests the next ones the worker takes (after the running one), in the given order. Returns
+    their earlier priorities, so the page can put them back (:func:`set_priorities`)."""
+
+    docs = []
+    for request_id in request_ids:
+        folder = _request_folder(work_root, request_id)
+        doc = read_request(folder)
+        if doc is not None and doc.get("status") == "queued":
+            docs.append((folder, doc))
+    if not docs:
+        raise LaunchError("대기 중인 요청이 없습니다")
+    top = max((int(q.get("priority") or 0) for q in list_requests(work_root, include_hidden=True)
+               if q.get("status") == "queued"), default=0)
+    previous = {}
+    for place, (folder, doc) in enumerate(docs):
+        previous[folder.name] = int(doc.get("priority") or 0)
+        update_request(folder, priority=top + len(docs) - place)
+    return previous
+
+
+def set_priorities(work_root: Path, priorities: dict[str, int]) -> int:
+    """Put back the priorities :func:`move_group_to_front` returned (requests still waiting only)."""
+
+    changed = 0
+    for request_id, priority in priorities.items():
+        folder = _request_folder(work_root, request_id)
+        doc = read_request(folder)
+        if doc is not None and doc.get("status") == "queued":
+            update_request(folder, priority=int(priority))
+            changed += 1
+    return changed
+
+
+def undo(work_root: Path, request_ids: list[str]) -> dict[str, list[str]]:
+    """Take back requests that were just queued and still wait: they are marked 되돌림 and leave every list. One the
+    worker already took is left as it is (``late``)."""
+
+    done, late = [], []
+    for request_id in request_ids:
+        folder = _request_folder(work_root, request_id)
+        doc = read_request(folder)
+        if doc is not None and doc.get("status") == "queued":
+            update_request(folder, status="cancelled", undone=True, hidden=True,
+                           finished=_now().isoformat(timespec="seconds"))
+            done.append(request_id)
+        else:
+            late.append(request_id)
+    return {"undone": done, "late": late}
+
+
+def remove(work_root: Path, request_ids: list[str]) -> list[str]:
+    """Take waiting requests out of the queue (빼기); :func:`restore` puts them back."""
+
+    out = []
+    for request_id in request_ids:
+        folder = _request_folder(work_root, request_id)
+        doc = read_request(folder)
+        if doc is not None and doc.get("status") == "queued":
+            now = _now().isoformat(timespec="seconds")
+            update_request(folder, status="cancelled", removed=now, finished=now)
+            out.append(request_id)
+    return out
+
+
+def restore(work_root: Path, request_ids: list[str]) -> list[str]:
+    """Put requests taken out with :func:`remove` back in the queue, at their old place."""
+
+    out = []
+    for request_id in request_ids:
+        folder = _request_folder(work_root, request_id)
+        doc = read_request(folder)
+        if doc is not None and doc.get("status") == "cancelled" and doc.get("removed"):
+            update_request(folder, status="queued", removed=None, finished=None)
+            out.append(request_id)
+    return out
+
+
+def held_seconds(doc: dict[str, Any]) -> float:
+    """How long a queued request still waits out its undo window (0 when the worker may take it)."""
+
+    stamp = doc.get("not_before")
+    if not stamp:
+        return 0.0
+    try:
+        due = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return 0.0
+    if due.tzinfo is None:
+        due = due.astimezone()
+    return max(0.0, (due - _now()).total_seconds())
+
+
 def cancel(work_root: Path, request_id: str) -> str:
     """Cancel a queued request, or stop a running one (its whole process group)."""
 
-    folder = queue_dir(Path(work_root)) / request_id
+    folder = _request_folder(work_root, request_id)
     doc = read_request(folder)
     if doc is None:
         raise LaunchError(f"없는 요청: {request_id}")
@@ -586,13 +693,22 @@ def ensure_worker(work_root: Path) -> bool:
     return True
 
 
-def _next(work_root: Path) -> Path | None:
+def _next(work_root: Path, held: list[float] | None = None) -> Path | None:
+    """The queued request the worker takes next. Requests still in their undo window are skipped; ``held`` gets
+    the shortest wait among them."""
+
     root = queue_dir(work_root)
-    queued = []
+    queued, waits = [], []
     for folder in (p for p in root.iterdir() if p.is_dir()):
         doc = read_request(folder)
         if doc and doc.get("status") == "queued":
+            wait = held_seconds(doc)
+            if wait > 0:
+                waits.append(wait)
+                continue
             queued.append((run_key({**doc, "id": doc.get("id") or folder.name}), folder))
+    if held is not None:
+        held[:] = [min(waits)] if waits else []
     return min(queued)[1] if queued else None
 
 
@@ -723,7 +839,14 @@ def run_worker(work_root: Path) -> int:
         count = 0
         while True:
             ran = 0
-            while (folder := _next(work_root)) is not None:
+            while True:
+                held: list[float] = []
+                folder = _next(work_root, held)
+                if folder is None:
+                    if held:  # just queued from the page: wait out the undo window, then take it
+                        time.sleep(min(held[0], 5.0) + 0.2)
+                        continue
+                    break
                 run_request(folder)
                 ran += 1
             count += ran
@@ -815,19 +938,20 @@ def stage_base(task: str) -> dict[str, Any]:
 
 
 def submit_docs(work_root: Path, docs: list[dict[str, Any]], *, gpus: str, report: bool,
-                data_root: Path | None, source: str, smoke: bool = False) -> list[dict[str, Any]]:
+                data_root: Path | None, source: str, smoke: bool = False,
+                hold_seconds: float = 0) -> list[dict[str, Any]]:
     """Validate and queue several experiments, then wake the worker."""
 
     planned = [(doc, plan_jobs(doc)) for doc in docs]  # every one valid before any is queued
     records = [submit(work_root, doc, gpus=gpus, report=report, data_root=data_root, n_jobs=len(jobs),
-                      source=source, smoke=smoke) for doc, jobs in planned]
+                      source=source, smoke=smoke, hold_seconds=hold_seconds) for doc, jobs in planned]
     if records:
         ensure_worker(work_root)
     return records
 
 
 def submit_studies(work_root: Path, names: list[str], *, gpus: str, report: bool, data_root: Path | None,
-                   source: str) -> list[dict[str, Any]]:
+                   source: str, hold_seconds: float = 0) -> list[dict[str, Any]]:
     """Queue hyperparameter search studies (``configs/hpo/<name>.yaml``) in the given order, then wake the worker.
     A study already waiting or running is refused; nothing is queued unless every name is valid."""
 
@@ -844,7 +968,8 @@ def submit_studies(work_root: Path, names: list[str], *, gpus: str, report: bool
             raise LaunchError(f"{name}: 이미 대기열에 있거나 실행 중입니다")
     specs = [(name, load_study(files[name])) for name in names]
     records = [submit(work_root, yaml.safe_load(files[name].read_text(encoding="utf-8")), gpus=gpus, report=report,
-                      data_root=data_root, n_jobs=spec.trials, source=source) for name, spec in specs]
+                      data_root=data_root, n_jobs=spec.trials, source=source, hold_seconds=hold_seconds)
+               for name, spec in specs]
     ensure_worker(work_root)
     return records
 

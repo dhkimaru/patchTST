@@ -60,17 +60,20 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    dash["실험실 대시보드<br/>server.py"]
+    dash["실험실 대시보드<br/>server.py · 실험 운영 화면 report/ops.py"]
+    board["결정 · 보고 · 설정<br/>board.py"]
     queue["대기열 · 작업자<br/>launch.py"]
-    train["ald-train<br/>학습 파이프라인"]
+    train["ald-train · ald-hpo<br/>학습 · 극한 탐색"]
     ledger["누적 기록<br/>ledger.py"]
     stages["모델 선정 단계<br/>stages.py"]
 
-    dash -->|"요청 YAML (양식 · 계획서 .md)"| queue
+    dash -->|"요청 YAML (양식 · 계획서 .md/.yaml · 제안)"| queue
+    dash <-->|"채택 · 보류 · 의견 · GPU 설정"| board
     queue -->|"요청 하나씩"| train
-    train -->|"결과 → work/experiments/"| ledger
+    train -->|"결과 → work/experiments/ · work/hpo/"| ledger
     ledger -->|"모든 job을 한 표로"| stages
-    stages -->|"판정 표 · 2 · 3단계 버튼"| dash
+    stages -->|"판정 표"| dash
+    board -->|"실험 종료 보고 · 제안 (configs/plan/reports)"| dash
 ```
 
 PatchTST를 먼저 충분히 탐색해 모든 대상에 쓰고, 기준선을 확실히 넘지 못한 대상에만 다른 모델을 쓰는 순서다.
@@ -84,4 +87,7 @@ PatchTST를 먼저 충분히 탐색해 모든 대상에 쓰고, 기준선을 확
 - 대시보드의 탐색 양식과 계획서(.md, `planfile.py`)는 둘 다 같은 요청 YAML로 바뀌어 `work/queue/`에 쌓인다.
   작업자 하나가 요청을 차례로 돌리므로 두 요청이 GPU를 나눠 쓰지 않는다.
 - LightGBM과의 차이는 판정 표에 참고로만 나오고 판정에는 쓰지 않는다.
-- 터미널에서는 `ald-queue stage2 --task forecast`처럼 같은 단계를 대기열에 넣는다 ([`TRAINING.md`](TRAINING.md) 8장).
+- 2 · 3단계는 터미널에서 `ald-queue stage2 --task forecast`처럼 대기열에 넣는다 ([`TRAINING.md`](TRAINING.md) 8장).
+- 실험 운영 화면(`report/ops.py`, 그림은 `report/opscharts.py`)은 탐색 현황(`hpo.studies_status`), 대기열, 결정 기록
+  (`work/lab/decisions.jsonl`), Claude의 실험 종료 보고(`configs/plan/reports/*.yaml`)를 `board.py`로 읽어 그린다.
+  넣기는 한 번 클릭과 10초 되돌리기(`launch.undo`, 요청의 `not_before`), 결정은 `POST /api/decide`.

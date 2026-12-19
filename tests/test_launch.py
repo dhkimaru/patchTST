@@ -136,7 +136,7 @@ def test_queue_worker_and_records(lab, tmp_path, monkeypatch):  # noqa: F811
 def test_worker_runs_the_result_summaries_after_each_batch(tmp_path, monkeypatch):
     """When the queue drains the worker runs the result scripts once; requests queued meanwhile run next."""
     calls, queue = [], iter(["a", None, "b", None, None])
-    monkeypatch.setattr(launch, "_next", lambda work_root: next(queue))
+    monkeypatch.setattr(launch, "_next", lambda work_root, held=None: next(queue))
     monkeypatch.setattr(launch, "run_request", lambda folder: calls.append(folder))
     monkeypatch.setattr(launch, "run_result_scripts", lambda work_root: calls.append("results"))
     monkeypatch.setenv("ALD_AUTO_RESULTS", "1")
