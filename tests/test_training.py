@@ -176,7 +176,7 @@ def test_step_aligned_blocks_never_mix_steps(lab, tmp_path, monkeypatch):
     sys.argv = ["step_choice.py", "--model", "ridge", "--folds", "2"]
     from ald_lab.training import evaluate
 
-    monkeypatch.setitem(evaluate.LEVEL_SPLITS, "TempAct_C", (530.0, "℃"))  # the synthetic temperature sits around 530: both ranges get rows
+    monkeypatch.setitem(evaluate.LEVEL_SPLITS, "TempAct_C", (500.0, "℃"))  # the synthetic temperature sits around 500: both ranges get rows
     try:
         runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "step_choice.py"), run_name="__main__")
     finally:
@@ -235,7 +235,7 @@ def test_step_aligned_blocks_never_mix_steps(lab, tmp_path, monkeypatch):
     assert np.allclose(ruled.loc[hit, "pred"], ruled.loc[hit, "recipe"]) and ruled.loc[hit, "model_used"].eq("레시피 평균").all()
     assert np.allclose(ruled.loc[~hit, "pred"], pair.loc[~hit, "pred"]) and np.allclose(ruled["pred_model"], pair["pred"])
     cell = predict_pair(package / "full", package / "cycle", trace, recipe_cells=[("SI-FL1", "공정 압력")])
-    inside = cell["step_name"].eq("SI-FL1") & (cell["recipe"] <= 530.0)  # TempAct_C split at 530 in this test
+    inside = cell["step_name"].eq("SI-FL1") & (cell["recipe"] <= 500.0)  # TempAct_C split at 500 in this test
     assert inside.any() and cell.loc[inside, "model_used"].eq("레시피 평균").all()
     assert not cell.loc[~inside, "model_used"].eq("레시피 평균").any()
     full = predict_traces(package / "full", trace)
