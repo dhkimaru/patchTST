@@ -34,6 +34,7 @@ CONFIRM = {"k": 5, "seeds": [42, 43, 44], "min_gain_pct": 5.0}
 # Studies run again under the record's own data conditions (12-14): the first run searched on the configs base, whose
 # input set differed from the dashboard run that holds the record, and its current-setting trial missed the record.
 RERUN = {"dcs": "MFCMon_DCS"}
+RERUN_FC = {"vg11": "VG11"}  # the first VG11 forecast search (11-24 ~ 12-05) ran on the configs base too (current-setting trial +29 %)
 
 # Model size and regularization (both tasks). PatchTST with every signal of a patch in one token (channel mixing):
 # channel-independent was 6x worse in the previous project and 164 times slower here, so it is not searched.
@@ -133,6 +134,10 @@ def main() -> None:
                           "g1_virtual_sensor_res05_cycleonly",
                           f"가상 센서 {target} 0.5초 사이클 전용 모델: 사이클 안 MAE 기준 극한 탐색 "
                           "(기록 run과 같은 데이터 조건으로 다시)"))
+    for key, target in RERUN_FC.items():
+        docs.append(study(f"x1r_fc_{key}", target, FORECAST["base"], FORECAST["objective"], FORECAST,
+                          FORECAST["base"], f"미래값 예측 {target}: PatchTST 하이퍼파라미터 극한 탐색 (검증 MAE, "
+                          "기록 run과 같은 데이터 조건으로 다시)"))
     for key, target in VS_1S.items():
         docs.append(study(f"x1_vs_{key}", target, "g1_virtual_sensor", "mae", VS_COMMON, "g1_virtual_sensor",
                           f"가상 센서 {target} 1초 공정 전체 모델: 극한 탐색 (검증 MAE)"))

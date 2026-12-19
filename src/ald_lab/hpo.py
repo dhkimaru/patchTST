@@ -1871,6 +1871,21 @@ def auto_confirm(spec: StudySpec, paths: LabPaths, *, gpus: str = "auto") -> dic
 CV_SPLITS = "split_v2_cv{}"
 
 
+def cv_candidates(rows: list[dict[str, Any]]) -> list[str]:
+    """Studies whose top-k confirmation beat their record and that have no cross-validation check yet (done or
+    queued): the ones the next adoption step needs. Virtual sensors first, forecasting last (it trains longest)."""
+
+    picked = []
+    for row in rows:
+        top, record = row.get("top") or {}, row.get("record") or {}
+        waiting = any(f.get("kind") == "교차검증 확인" for f in row.get("followups") or [])
+        if (top.get("mean") is not None and record.get("mean") and top["mean"] < float(record["mean"])
+                and not row.get("cv") and not waiting and row.get("state") not in ("running", "queued")):
+            picked.append(row)
+    picked.sort(key=lambda r: (r.get("task") == "forecast", r["name"]))
+    return [r["name"] for r in picked]
+
+
 def _best_confirmed(spec: StudySpec, paths: LabPaths, context_seconds: float) -> tuple[dict[str, Any], float]:
     """Job params and window length of the study's best setting: the best of the top-k confirmation when it ran,
     else the best trial."""

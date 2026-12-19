@@ -517,7 +517,16 @@ def hpo_html(paths: Any, *, live: bool = True) -> str:
     submit = ('<div class="lab-actions" id="lab-hpo-actions"><button type="button" class="pl-btn pl-main" data-hpo-submit '
               'data-arm="한 번 더 누르면 대기열에 넣습니다">▶ 체크한 탐색을 대기열에 넣기</button><span class="lab-msg"></span></div>'
               if live else "")
-    table = ('<h4>시작한 탐색</h4><div class="tw lab-hpo-scroll"><table class="lab-hpo"><tr><th></th><th>탐색</th><th>상태</th>'
+    from ..hpo import cv_candidates
+
+    cands = cv_candidates([r for r in rows if "error" not in r or "target" in r])
+    bulk = (f'<div class="lab-actions" id="lab-hpo-cvall"><button type="button" class="pl-btn" data-hpo-cv-all '
+            f'data-arm="한 번 더 누르면 {len(cands)}개를 넣습니다" title="{r.e(", ".join(cands))}">'
+            f"확정 개선 {len(cands)}개 모두 교차검증 확인</button>"
+            '<span class="sub">상위 5개 확정이 기록을 넘은 탐색마다 지금 설정과 새 설정을 교차검증 5묶음 × seed 3개로 비교 '
+            '(탐색 하나에 요청 10건, 가상 센서 먼저)</span><span class="lab-msg"></span></div>'
+            if live and cands else "")
+    table = (bulk + '<h4>시작한 탐색</h4><div class="tw lab-hpo-scroll"><table class="lab-hpo"><tr><th></th><th>탐색</th><th>상태</th>'
              "<th>진행</th><th>결과 (누적 기록과 비교)</th><th>동작</th></tr>" + "".join(started) + "</table></div>"
              if started else '<h4>시작한 탐색</h4><p class="empty">아직 시작한 탐색이 없습니다.</p>')
     groups = []
@@ -674,13 +683,19 @@ get('/api/meta').then(meta=>{M=meta;$('lab-offline').hidden=true;$('lab-live').h
 // pauses the refresh, the second one acts
 let HPO_HOLD=0;
 let PICKS=[];  // checked studies in the order they were clicked: the queue takes them in that order
+// One refresh at a time: on a slow server two overlapping refreshes used to tidy PICKS against the checked state of
+// the moment each was asked for, so boxes clicked in between kept their check but lost their number (12-14).
+let HPO_BUSY=false,HPO_AGAIN=false;
 function arm(b,fn){if(b.classList.contains('armed')){b.classList.remove('armed');HPO_HOLD=0;fn();return;}
   const text=b.textContent;b.classList.add('armed');b.textContent=b.dataset.arm;HPO_HOLD=Date.now()+5000;
   setTimeout(()=>{if(b.classList.contains('armed')){b.classList.remove('armed');b.textContent=text;}},5000);}
 function hpo(){const box=$('lab-hpo');if(!box||Date.now()<HPO_HOLD)return;
-  const keep=new Set([...box.querySelectorAll('.lab-hpo-pick:checked')].map(i=>i.value));
-  const msg=(box.querySelector('#lab-hpo-actions .lab-msg')||{}).textContent||'';
+  if(HPO_BUSY){HPO_AGAIN=true;return;}  // the running refresh is followed by one more
+  HPO_BUSY=true;
   get('/api/fragment/hpo').then(html=>{if(Date.now()<HPO_HOLD)return;
+    // the state when the new table arrives (not when it was asked for): clicks made while waiting stay
+    const keep=new Set([...box.querySelectorAll('.lab-hpo-pick:checked')].map(i=>i.value));
+    const msgs={};box.querySelectorAll('[id] > .lab-msg').forEach(m=>{msgs[m.parentElement.id]=m.textContent;});
     const sc=box.querySelector('.lab-hpo-scroll'),top=sc?sc.scrollTop:0,left=sc?sc.scrollLeft:0;
     const open=new Set([...box.querySelectorAll('details[data-key][open]')].map(d=>d.dataset.key));
     box.innerHTML=html;box.querySelectorAll('.lab-hpo-pick').forEach(i=>{if(keep.has(i.value))i.checked=true;});
@@ -690,7 +705,7 @@ function hpo(){const box=$('lab-hpo');if(!box||Date.now()<HPO_HOLD)return;
       if(!s){s=document.createElement('span');s.className='lab-pick-n sub';i.after(s);}const n=PICKS.indexOf(i.value);s.textContent=n<0?'':' '+(n+1);});
     PICKS=PICKS.filter(n=>keep.has(n));mark();
     box.querySelectorAll('.lab-hpo-pick').forEach(i=>i.onchange=()=>{PICKS=PICKS.filter(n=>n!==i.value);if(i.checked)PICKS.push(i.value);mark();});
-    const m=box.querySelector('#lab-hpo-actions .lab-msg');if(m)m.textContent=msg;
+    box.querySelectorAll('[id] > .lab-msg').forEach(m=>{if(msgs[m.parentElement.id])m.textContent=msgs[m.parentElement.id];});
     const say=t=>{const x=box.querySelector('#lab-hpo-actions .lab-msg');if(x)x.textContent=t;};
     const gpus=()=>F?[...F.gpus].sort().join(',')||'cpu':'auto';
     const done=(b,text)=>r=>{say(r.error?'오류: '+r.error:text);if(b)b.disabled=false;queue();hpo();};
@@ -700,6 +715,9 @@ function hpo(){const box=$('lab-hpo');if(!box||Date.now()<HPO_HOLD)return;
       arm(sub,()=>{sub.disabled=true;say('대기열에 넣는 중…');post('/api/hpo/submit',{names:names,gpus:gpus(),report:false}).then(r=>{if(!r.error)PICKS=[];done(sub,'체크한 순서대로 대기열에 넣었습니다: '+names.join(', '))(r);});});};
     box.querySelectorAll('[data-hpo-top]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
       post('/api/hpo/top',{name:b.dataset.hpoTop,k:5,seeds:'42,43,44',gpus:gpus()}).then(done(null,b.dataset.hpoTop+': 상위 5개 확정을 대기열에 넣었습니다'));}));
+    const cvall=box.querySelector('[data-hpo-cv-all]');if(cvall)cvall.onclick=()=>arm(cvall,()=>{cvall.disabled=true;
+      post('/api/hpo/cvcheck_all',{gpus:gpus()}).then(r=>{const m=box.querySelector('#lab-hpo-cvall .lab-msg');
+        if(m)m.textContent=r.error?'오류: '+r.error:' 넣었습니다: '+r.studies.join(', ')+' (요청 '+r.ids.length+'건)';queue();hpo();});});
     box.querySelectorAll('[data-hpo-cv]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
       post('/api/hpo/cvcheck',{name:b.dataset.hpoCv,gpus:gpus()}).then(done(null,b.dataset.hpoCv+': 교차검증 확인을 대기열에 넣었습니다 (요청 10건)'));}));
     box.querySelectorAll('[data-q-stop]').forEach(b=>b.onclick=()=>arm(b,()=>{b.disabled=true;
@@ -708,7 +726,7 @@ function hpo(){const box=$('lab-hpo');if(!box||Date.now()<HPO_HOLD)return;
       post('/api/cancel',{id:b.dataset.qCancel}).then(done(null,'취소했습니다'));}));
     box.querySelectorAll('[data-q-next]').forEach(b=>b.onclick=()=>{b.disabled=true;
       post('/api/queue/next',{id:b.dataset.qNext}).then(done(null,'다음 차례로 옮겼습니다'));});
-  }).catch(()=>{});}
+  }).catch(()=>{}).finally(()=>{HPO_BUSY=false;if(HPO_AGAIN){HPO_AGAIN=false;setTimeout(hpo,0);}});}
 // a whole plan file (markdown): preview every request, then queue them all in the order written
 function planText(){return $('lab-file-text').value;}
 function fileBody(){return {text:planText(),gpus:F?[...F.gpus].sort().join(',')||'cpu':'auto'};}

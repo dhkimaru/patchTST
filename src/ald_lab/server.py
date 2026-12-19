@@ -356,6 +356,26 @@ class Lab:
                                       estimate_minutes=round(float(fit) * -(-len(doc["seeds"]) // hpo._workers(gpus)), 2))
         return {"ids": [r["id"] for r in records]}
 
+    def hpo_cvcheck_all(self, form: dict[str, Any]) -> dict[str, Any]:
+        """Queue the cross-validation check of every study with a confirmed gain and no check yet, in one go: the
+        documents of all of them are built first, so a study without a record stops the whole request."""
+
+        from . import hpo
+
+        names = hpo.cv_candidates(hpo.studies_status(self.paths)["rows"])
+        if not names:
+            raise launch.LaunchError("교차검증할 확정 개선이 없습니다 (상위 5개 확정이 기록을 넘은 탐색이 없거나 이미 넣었습니다)")
+        files = {p.stem: p for p in hpo.study_files()}
+        for name in names:  # every study can build its check before any is queued
+            try:
+                hpo.cv_check_docs(hpo.load_study(files[name]), self.paths)
+            except hpo.StudyError as exc:
+                raise launch.LaunchError(f"{name}: {exc}") from exc
+        ids = []
+        for name in names:
+            ids += self.hpo_cvcheck({"name": name, "gpus": form.get("gpus") or "auto"})["ids"]
+        return {"ids": ids, "studies": names}
+
     def queue_next(self, form: dict[str, Any]) -> dict[str, Any]:
         return {"priority": launch.move_to_front(self.paths.work_root, str(form.get("id") or ""))}
 
@@ -523,6 +543,8 @@ def make_handler(lab: Lab) -> type[BaseHTTPRequestHandler]:
                     self._json(lab.hpo_refcheck(form))
                 elif url.path == "/api/hpo/cvcheck":
                     self._json(lab.hpo_cvcheck(form))
+                elif url.path == "/api/hpo/cvcheck_all":
+                    self._json(lab.hpo_cvcheck_all(form))
                 elif url.path == "/api/queue/next":
                     self._json(lab.queue_next(form))
                 elif url.path == "/api/rebuild":

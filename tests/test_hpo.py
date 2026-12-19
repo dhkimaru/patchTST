@@ -769,3 +769,40 @@ def test_cv_check_compares_current_and_best_fold_by_fold(lab, tmp_path, monkeypa
     assert found["verdict"].startswith("1/5")
     hpo.report_study(spec, paths, importance=False)
     assert "[교차검증 확인]" in (paths.work_root / "reports" / "hpo_cvc.txt").read_text(encoding="utf-8")
+
+
+def test_cv_candidates_are_confirmed_gains_without_a_check(lab, tmp_path, monkeypatch):  # noqa: F811
+    from ald_lab.report.lab import hpo_html
+    from ald_lab.server import Lab
+
+    rows = [
+        {"name": "fc_gain", "task": "forecast", "state": "done", "top": {"mean": 0.9}, "record": {"mean": 1.0}},
+        {"name": "vs_gain", "task": "virtual_sensor", "state": "done", "top": {"mean": 0.5}, "record": {"mean": 1.0}},
+        {"name": "vs_worse", "task": "virtual_sensor", "state": "done", "top": {"mean": 1.1}, "record": {"mean": 1.0}},
+        {"name": "vs_checked", "task": "virtual_sensor", "state": "done", "top": {"mean": 0.5}, "record": {"mean": 1.0},
+         "cv": {"folds": []}},
+        {"name": "vs_waiting", "task": "virtual_sensor", "state": "done", "top": {"mean": 0.5}, "record": {"mean": 1.0},
+         "followups": [{"kind": "교차검증 확인"}]},
+        {"name": "vs_no_record", "task": "virtual_sensor", "state": "done", "top": {"mean": 0.5}, "record": None},
+    ]
+    assert hpo.cv_candidates(rows) == ["vs_gain", "fc_gain"]  # virtual sensors first, forecasting last
+
+    paths, split_path = lab
+    base = _ledger_reference(tmp_path, split_path, paths)
+    study = _study(tmp_path, base, name="cvall", trials=2, enqueue=[], pruner={"kind": "none"},
+                   enqueue_from={"experiment": "synthetic", "min_seeds": 2}, space={"d_model": [8, 16]})
+    hpo.run_study(study, paths, devices=["cpu"])
+    monkeypatch.setattr(hpo, "study_files", lambda folder_=None: [study])
+    monkeypatch.setattr(launch, "ensure_worker", lambda work_root: False)
+    monkeypatch.setattr(hpo, "top_results", lambda spec, paths_: {"label": "cvall_r1", "mean": 1e-9, "seeds": 3,
+                                                                   "settings": 1})  # a confirmation far below
+    page = hpo_html(paths, live=True)
+    assert "확정 개선 1개 모두 교차검증 확인" in page and "data-hpo-cv-all" in page
+    out = Lab(paths, examples=False).hpo_cvcheck_all({"gpus": "cpu"})
+    assert out["studies"] == ["cvall"] and len(out["ids"]) == 10
+    page = hpo_html(paths, live=True)
+    assert "data-hpo-cv-all" not in page and "교차검증 확인: 1번째로 대기" in page  # queued: not offered twice
+    with pytest.raises(launch.LaunchError):
+        Lab(paths, examples=False).hpo_cvcheck_all({"gpus": "cpu"})
+    for i in out["ids"]:
+        launch.cancel(paths.work_root, i)
