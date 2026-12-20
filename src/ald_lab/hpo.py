@@ -28,7 +28,7 @@ import os
 import re
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -443,8 +443,10 @@ def reference_rows(work_root: Path, experiment: str, *, model: str = "patchtst",
                      "sd": sd, "sd_pct": (sd / mean * 100) if sd is not None and mean else None,
                      "exp_dir": g["exp_dir"].iloc[0]})
     frame = pd.DataFrame(rows)
-    enough = frame[frame["seeds"] >= min_seeds]
-    frame = enough if len(enough) else frame
+    # Per target: settings with at least ``min_seeds`` seeds when it has any, else what it has. A target nobody
+    # searched may only have a one-seed record, and 전파 still needs its setting and data conditions (12-21).
+    enough = frame["seeds"] >= min_seeds
+    frame = frame[enough | ~enough.groupby(frame["target"]).transform("any")]
     best = frame.loc[frame.groupby("target")["mean"].idxmin()]
     return best.sort_values("target").reset_index(drop=True)
 
@@ -774,8 +776,9 @@ def run_study(path: str | Path, paths: LabPaths, *, devices: list[str], trials: 
                 {"source": source, "from_record": source != str(_base_path(spec.base)), "inputs": str(cfg.inputs),
                  "region": cfg.region, "split": str(cfg.raw.get("data", {}).get("split")),
                  "written": datetime.now().isoformat(timespec="seconds")})
-    exp_dir = Path(paths.work_root) / "experiments" / spec.name / datetime.now().strftime("%Y%m%d-%H%M%S")
-    exp_dir.mkdir(parents=True, exist_ok=True)
+    from .training.runner import new_run_dir
+
+    exp_dir = new_run_dir(Path(paths.work_root) / "experiments" / spec.name)
     (exp_dir / "experiment.yaml").write_text(yaml.safe_dump(cfg.raw, allow_unicode=True, sort_keys=False),
                                              encoding="utf-8")
     shutil.copyfile(spec.path, exp_dir / "study.yaml")
@@ -1516,7 +1519,8 @@ def study_label(spec: StudySpec, task: str) -> str:
 
 
 def request_label(q: dict[str, Any]) -> tuple[str, str | None]:
-    """(kind, study) of a queue request: 극한 탐색, 재현 확인 or 상위 5개 확정 of a study, or 실험."""
+    """(kind, study) of a queue request: 극한 탐색, 재현 확인, 상위 5개 확정, 교차검증 확인, 전파 확인 (the study whose
+    setting is tried on another target) or 신호 묶음 빼기 (2단계 P1) of a study, or 실험."""
 
     name = str(q.get("name") or "")
     if q.get("kind") == "hpo":
@@ -1526,6 +1530,11 @@ def request_label(q: dict[str, Any]) -> tuple[str, str | None]:
     match = re.match(r"^(.*)_top\d+(?:_w.*)?$", name)
     if match:
         return "상위 5개 확정", match.group(1)
+    spread = spread_parts(name)
+    if spread and spread["fold"] is not None:
+        return "전파 확인", spread["source"]
+    if name.endswith(ABLATION_SUFFIX):
+        return "신호 묶음 빼기", name[: -len(ABLATION_SUFFIX)]
     match = re.match(r"^(.*)_cv\d+_(?:cur|best)$", name)
     if match:
         return "교차검증 확인", match.group(1)
@@ -1577,7 +1586,7 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
     for place, q in enumerate(run_order(requests)):
         kind, study = request_label(q)
         row = by_request.get(q["id"]) if kind == "극한 탐색" else None
-        item = {"id": q["id"], "status": q["status"], "place": place, "kind": kind, "study": study,
+        item = {"id": q["id"], "status": q["status"], "place": place, "kind": kind, "study": study, "name": q.get("name"),
                 "title": f"{kind} {study}" if study else str(q.get("memo") or q.get("name")),
                 "n_jobs": q.get("n_jobs"), "progress": q.get("progress"), "start_at": None, "end_at": None, "basis": ""}
         minutes = None
@@ -1641,7 +1650,7 @@ def studies_status(paths: LabPaths, folder: Path | None = None) -> dict[str, Any
             "request": req.get("id") if req else None, "request_status": req.get("status") if req else None,
             "report": f"hpo_{spec.name}.txt", "finished": 0, "counts": None, "progress": None,
             "has_reference_source": bool(spec.enqueue_from), "refcheck": None, "record": None, "top": None,
-            "cv": None,
+            "cv": None, "ablation": None,
         }
         journal = study_dir(paths, spec.name) / "study.journal"
         if journal.is_file():
@@ -1659,7 +1668,7 @@ def studies_status(paths: LabPaths, folder: Path | None = None) -> dict[str, Any
         row["auto"] = _read_json_file(study_dir(paths, spec.name) / "auto_confirm.json")
         for key_name, reader, extra in (("record", record_baseline, (ledger_cache,)),
                                         ("refcheck", refcheck_results, ()), ("top", top_results, ()),
-                                        ("cv", cv_results, ())):
+                                        ("cv", cv_results, ()), ("ablation", ablation_results, ())):
             try:  # each can exist before the study ever ran
                 row[key_name] = reader(spec, paths, *extra)
             except Exception as exc:  # noqa: BLE001  (a half-written file: try again on the next refresh)
@@ -1930,27 +1939,59 @@ def _best_confirmed(spec: StudySpec, paths: LabPaths, context_seconds: float) ->
     return materialize(params, context_seconds)
 
 
+def _collected(paths: LabPaths, ledger: pd.DataFrame | None) -> pd.DataFrame:
+    if ledger is not None:
+        return ledger
+    from .ledger import collect_ledger
+
+    return collect_ledger(paths.work_root)
+
+
+def _record_inputs(base: dict[str, Any], row: dict[str, Any]) -> Any:
+    """The input set the record trained with: its named set or explicit list (``data.inputs`` for "default")."""
+
+    data = base.get("data") or {}
+    name = str(row.get("input_set") or "default")
+    if name != "default":
+        return (data.get("input_sets") or {}).get(name, name)
+    return data.get("inputs", "all")
+
+
+def _narrow_inputs(doc: dict[str, Any], spec: Any) -> None:
+    """Train one input set only: the record's (a base run with several input sets would train them all)."""
+
+    data = doc.setdefault("data", {})
+    data["inputs"] = spec
+    data.pop("input_sets", None)
+
+
 def cv_check_docs(spec: StudySpec, paths: LabPaths, *, folds: list[int] | None = None,
-                  seeds: list[int] | None = None, ledger: pd.DataFrame | None = None) -> list[dict[str, Any]]:
+                  seeds: list[int] | None = None, ledger: pd.DataFrame | None = None,
+                  setting_from: StudySpec | None = None) -> list[dict[str, Any]]:
     """Experiments that set the current setting (the record) and the study's best setting side by side on the
     cross-validation folds, under the record run's data conditions: does the gain found on the validation runs hold
     on other runs? One experiment per fold and setting (an experiment has one window length).
 
     The record is collected once here (or passed in as ``ledger``): it reads every run folder, and the button that
     checked eleven studies at once used to collect it five times per study, so the request ran for many minutes
-    without an answer (12-19)."""
+    without an answer (12-19).
 
-    if ledger is None:
-        from .ledger import collect_ledger
+    ``setting_from`` (설정 전파): the best setting comes from that study instead, tried on ``spec``'s target with
+    that target's own record, data conditions and folder names (``spec`` = :func:`spread_spec`)."""
 
-        ledger = collect_ledger(paths.work_root)
+    ledger = _collected(paths, ledger)
     row = record_run(spec, paths, ledger=ledger)
     if row is None:
         raise StudyError(f"{spec.name}: 누적 기록에 지금 설정이 없습니다")
     base, _ = study_base_doc(spec, paths, ledger=ledger)
-    best_params, best_context = _best_confirmed(spec, paths, float((base.get("window") or {}).get("context_seconds", 192)))
+    source = setting_from or spec
+    source_base = base if setting_from is None else study_base_doc(source, paths, ledger=ledger)[0]
+    best_params, best_context = _best_confirmed(
+        source, paths, float((source_base.get("window") or {}).get("context_seconds", 192)))
+    word = "교차검증" if setting_from is None else f"{source.name} 설정 전파"
     settings = (("cur", "지금 설정", dict(row["params"] or {}), float(row["context_seconds"]), {}),
-                ("best", "탐색 최고 설정", best_params, best_context, dict(spec.train)))
+                ("best", "탐색 최고 설정" if setting_from is None else "전파할 설정", best_params, best_context,
+                 dict(source.train)))
     docs = []
     for fold in folds or [1, 2, 3, 4, 5]:
         for tag, name, params, context, train in settings:
@@ -1959,10 +2000,11 @@ def cv_check_docs(spec: StudySpec, paths: LabPaths, *, folds: list[int] | None =
             doc["targets"] = [spec.target]
             doc["seeds"] = [int(s) for s in seeds or [42, 43, 44]]
             doc.setdefault("data", {})["split"] = CV_SPLITS.format(fold)
+            _narrow_inputs(doc, _record_inputs(base, row))
             doc.setdefault("window", {})["context_seconds"] = float(context)
             doc["train"] = {**(doc.get("train") or {}), **train}
-            doc["study"] = f"hpo_cv:{spec.name}"
-            doc["description"] = f"{spec.name} 교차검증 {fold}: {name}"
+            doc["study"] = f"hpo_cv:{spec.name}" if setting_from is None else f"hpo_sp:{source.name}"
+            doc["description"] = f"{spec.name} {word} {fold}: {name}"
             doc["models"] = [{"name": spec.model, "label": f"{spec.model}_{tag}", "params": params}]
             docs.append(doc)
     return docs
@@ -2003,6 +2045,308 @@ def cv_results(spec: StudySpec, paths: LabPaths) -> dict[str, Any] | None:
         verdict = (f"새 설정이 5묶음 중 {wins}묶음에서 나음, 평균 {mean:+.1f}%: "
                    + ("채택 권장" if wins >= 4 and mean < 0 else "채택 보류 (다른 run에서 이득이 유지되지 않음)"))
     return {"metric": spec.objective, "folds": folds, "verdict": verdict}
+
+
+# ----------------------------------------------------------------------------- 2단계: 설정 전파 and P1
+
+SPREAD_INFIX = "_sp_"  # 설정 전파 runs: <study>_sp_<target>_cv<fold>_<cur|best>
+ABLATION_SUFFIX = "_p1"  # 2단계 P1 runs: <study>_p1
+_SPREAD_NAME = re.compile(r"^(?P<source>.+?)_sp_(?P<target>.+?)(?:_cv(?P<fold>\d+)_(?P<tag>cur|best))?$")
+P1_SEEDS = (42, 43)
+# The signal groups P1 removes one at a time (column dictionary group and role; every column is in exactly one).
+SIGNAL_GROUPS = {"pressure": "압력계", "temp": "온도 실측", "heater": "히터 출력 · 온도 제어", "gas": "가스 유량",
+                 "valve": "밸브", "rf": "RF", "apc": "APC", "recipe": "레시피 설정값", "aux": "보조 계측"}
+
+
+def spread_name(source: str, target: str) -> str:
+    return f"{source}{SPREAD_INFIX}{target}"
+
+
+def spread_parts(name: Any) -> dict[str, Any] | None:
+    """``source``, ``target``, ``fold`` and ``tag`` of a 설정 전파 name (``<study>_sp_<target>``) or of one of its
+    experiments (``…_cv<fold>_<cur|best>``; fold and tag are None for the bare name), else None."""
+
+    match = _SPREAD_NAME.match(str(name or ""))
+    if not match:
+        return None
+    fold = match.group("fold")
+    return {"source": match.group("source"), "target": match.group("target"), "fold": int(fold) if fold else None,
+            "tag": match.group("tag"), "name": spread_name(match.group("source"), match.group("target"))}
+
+
+def spread_spec(source: StudySpec, target: str) -> StudySpec:
+    """A study seen from another target (설정 전파): that target's own record (``enqueue_from`` filtered to it), the
+    record run's data conditions and folder names of its own; the setting tried stays the study's."""
+
+    if target == source.target:
+        raise StudyError(f"{source.name}: 전파할 대상이 탐색 대상과 같습니다 ({target})")
+    return replace(source, name=spread_name(source.name, target), target=target)
+
+
+def spread_docs(source: StudySpec, target: str, paths: LabPaths, *, folds: list[int] | None = None,
+                seeds: list[int] | None = None, ledger: pd.DataFrame | None = None) -> list[dict[str, Any]]:
+    """설정 전파: the study's best setting (the one adopted after its cross-validation) against ``target``'s current
+    setting on the same 5 folds, like :func:`cv_check_docs` (10 experiments, judged by the same rule)."""
+
+    return cv_check_docs(spread_spec(source, target), paths, folds=folds, seeds=seeds, ledger=ledger,
+                         setting_from=source)
+
+
+def spread_results(source: StudySpec, target: str, paths: LabPaths) -> dict[str, Any] | None:
+    return cv_results(spread_spec(source, target), paths)
+
+
+def spread_pairs(paths: LabPaths, requests: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Every (study, target) whose 설정 전파 was ever queued or has run folders, in the order first queued."""
+
+    names = [str(q.get("name") or "") for q in sorted(requests, key=lambda q: str(q.get("created") or ""))]
+    root = Path(paths.work_root) / "experiments"
+    if root.is_dir():
+        names += sorted(p.name for p in root.glob(f"*{SPREAD_INFIX}*_cv*") if p.is_dir())
+    out: list[tuple[str, str]] = []
+    for name in names:
+        parts = spread_parts(name)
+        if parts and parts["fold"] is not None and (parts["source"], parts["target"]) not in out:
+            out.append((parts["source"], parts["target"]))
+    return out
+
+
+def _setting_as_trial(spec: StudySpec, row: dict[str, Any]) -> dict[str, Any]:
+    """A record's setting named as the study's trials name theirs (what a current-setting trial of ``spec`` would
+    train): the record's params, then its run's train settings, then the defaults (:func:`_unrecorded_defaults`).
+    The 전파 판단 card sets it against the study's adopted trial key by key."""
+
+    from types import SimpleNamespace
+
+    params = dict(row.get("params") or {})
+    try:
+        run_doc = yaml.safe_load((Path(str(row["exp_dir"])) / "experiment.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, KeyError):
+        run_doc = {}
+    run_train = dict(run_doc.get("train") or {})
+    for key, value in run_train.items():
+        params.setdefault(f"train.{key}", value)
+    params[CONTEXT_KEY] = float(row["context_seconds"])
+    sample = float((run_doc.get("data") or {}).get("sample_seconds") or 1.0)
+    params.update(_unrecorded_defaults(spec, SimpleNamespace(sample_seconds=sample), params, run_train))
+    params.pop(INPUT_KEY, None)
+    job, context = materialize(params, float(row["context_seconds"]))
+    return {**job, CONTEXT_KEY: context}
+
+
+def spread_status(paths: LabPaths, requests: list[dict[str, Any]], *,
+                  ledger: pd.DataFrame | None = None) -> list[dict[str, Any]]:
+    """Per 설정 전파 pair: the target's record, its record setting (when ``ledger`` is given), the fold results and
+    its requests. Pairs of a study file that no longer exists are left out."""
+
+    from .training.selection import unit_of
+
+    files = {p.stem: p for p in study_files()}
+    cache: dict[str, Any] = {"ledger": ledger} if ledger is not None and len(ledger) else {}
+    out = []
+    for source, target in spread_pairs(paths, requests):
+        if source not in files:
+            continue
+        try:
+            spec = spread_spec(load_study(files[source]), target)
+            record = record_baseline(spec, paths, cache)
+            row = record_run(spec, paths, ledger=cache["ledger"]) if "ledger" in cache else None
+            cv = cv_results(spec, paths)
+        except Exception as exc:  # noqa: BLE001  (a broken study file or a half-written run: shown, not fatal)
+            out.append({"name": spread_name(source, target), "source": source, "target": target,
+                        "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        mine = [{"id": q.get("id"), "status": q.get("status"), "name": q.get("name")} for q in requests
+                if (spread_parts(q.get("name")) or {}).get("name") == spec.name and not q.get("undone")]
+        out.append({"name": spec.name, "source": source, "target": target, "model": spec.model,
+                    "objective": spec.objective, "base": spec.base, "unit": unit_of(target, None), "record": record,
+                    "record_params": _setting_as_trial(spec, row) if row else None,
+                    "cv": cv, "requests": mine})
+    return out
+
+
+def signal_group(group: Any, role: Any) -> str:
+    """The P1 group of a column: recipe setpoints apart, then by dictionary group (heater outputs and temperature
+    targets together; line heaters, gas-line pressures, cooling water and other side readings as 보조 계측)."""
+
+    if role == "setpoint":
+        return "recipe"
+    if group == "temperature":
+        return "temp" if role == "measurement" else "heater"
+    return {"pressure": "pressure", "heater_power": "heater", "gas_flow": "gas", "valve": "valve", "rf": "rf",
+            "exhaust_control": "apc"}.get(str(group), "aux")
+
+
+def _near_copies(paths: LabPaths | None) -> pd.DataFrame | None:
+    """The near-copy pairs of the data overview (the runs find them again on their training runs)."""
+
+    path = Path(paths.work_root) / "data_overview" / "near_copies.parquet" if paths is not None else None
+    try:
+        return pd.read_parquet(path) if path is not None and path.is_file() else None
+    except Exception:  # noqa: BLE001  (no parquet engine or a half-written file: the runs still drop them)
+        return None
+
+
+def ablation_sets(target: str, task: str, base: dict[str, Any], row: dict[str, Any], *,
+                  dictionary: pd.DataFrame | None = None, near_copies: pd.DataFrame | None = None
+                  ) -> tuple[dict[str, Any], dict[str, str], dict[str, int]]:
+    """Input sets of 2단계 P1: ``base`` (the record's own set) and ``no_<group>`` per signal group, the columns
+    the record's set gives this target without that group (a forecast keeps its target's own history).
+
+    Returns the sets, the groups left out with the reason (removing them changes nothing: no column of theirs is
+    among the inputs, e.g. the pressure gauges of a pressure virtual sensor are already out as its family) and
+    how many columns each set removes."""
+
+    from types import SimpleNamespace
+
+    from .data.columns import load_column_dictionary
+    from .training.config import ConfigError, resolve_inputs
+    from .training.prepare import usable_columns
+
+    columns = dictionary if dictionary is not None else load_column_dictionary()[0]
+    usable = usable_columns(columns)
+    record_set = _record_inputs(base, row)
+    data = base.get("data") or {}
+    exclude = [str(c) for c in data.get("exclude") or []]
+
+    def resolved(inputs: Any) -> list[str]:
+        cfg = SimpleNamespace(input_sets={"x": inputs}, inputs=inputs, task=task, exclude=exclude,
+                              exclude_target_family=bool(data.get("exclude_target_family", True)))
+        return resolve_inputs(cfg, target, usable=usable, dictionary=columns, near_copies=near_copies, input_set="x")[0]
+
+    full = resolved(record_set)
+    info = columns.set_index("column")
+    group_of = {c: signal_group(info.at[c, "group"] if c in info.index else None,
+                                info.at[c, "role"] if c in info.index else None) for c in full}
+    sets: dict[str, Any] = {"base": record_set}
+    skipped: dict[str, str] = {}
+    removed: dict[str, int] = {}
+    for key in SIGNAL_GROUPS:
+        drop = [c for c in full if group_of[c] == key and not (task == "forecast" and c == target)]
+        if not drop:
+            skipped[key] = "빼도 입력이 같음 (입력에 없거나 대상과 같은 계열이라 이미 빠짐)"
+            continue
+        keep = [c for c in full if c not in drop]
+        try:
+            resolved(keep)
+        except ConfigError:
+            skipped[key] = "빼면 입력이 남지 않음"
+            continue
+        sets[f"no_{key}"] = keep
+        removed[key] = len(drop)
+    return sets, skipped, removed
+
+
+def ablation_doc(spec: StudySpec, paths: LabPaths, *, use_best: bool, seeds: list[int] | None = None,
+                 ledger: pd.DataFrame | None = None, dictionary: pd.DataFrame | None = None) -> dict[str, Any]:
+    """2단계 P1 of one study: the record's input set and, signal group by signal group, the same set without it,
+    all with one setting (the adopted best, or the record's when the study was held) on the record's split and data
+    conditions. One experiment (seeds 42 and 43 by default); its runs stay out of the records (``study``)."""
+
+    ledger = _collected(paths, ledger)
+    row = record_run(spec, paths, ledger=ledger)
+    if row is None:
+        raise StudyError(f"{spec.name}: 누적 기록에 지금 설정이 없습니다")
+    base, _ = study_base_doc(spec, paths, ledger=ledger)
+    if use_best:
+        params, context = _best_confirmed(spec, paths, float((base.get("window") or {}).get("context_seconds", 192)))
+        train, tag = dict(spec.train), "best"
+    else:
+        params, context, train, tag = dict(row["params"] or {}), float(row["context_seconds"]), {}, "cur"
+    sets, skipped, removed = ablation_sets(spec.target, str(base.get("task")), base, row, dictionary=dictionary,
+                                           near_copies=_near_copies(paths))
+    doc = copy.deepcopy(base)
+    doc["name"] = f"{spec.name}{ABLATION_SUFFIX}"
+    doc["targets"] = [spec.target]
+    doc["seeds"] = [int(s) for s in seeds or P1_SEEDS]
+    data = doc.setdefault("data", {})
+    data["inputs"] = sets["base"]
+    data["input_sets"] = sets
+    doc.setdefault("window", {})["context_seconds"] = float(context)
+    doc["train"] = {**(doc.get("train") or {}), **train}
+    doc["study"] = f"hpo_p1:{spec.name}"
+    doc["description"] = (f"{spec.name} 신호 묶음 빼기 (2단계 P1): {'채택한 설정' if use_best else '지금 설정'}, "
+                          f"묶음 {len(sets) - 1}개")
+    doc["models"] = [{"name": spec.model, "label": f"{spec.model}_{tag}", "params": params}]
+    doc["ablation"] = {"setting": tag, "skipped": skipped, "removed": removed}
+    return doc
+
+
+def _seed_stats(values: dict[int, float]) -> dict[str, Any]:
+    vals = list(values.values())
+    mean = float(np.mean(vals))
+    sd = float(np.std(vals, ddof=1)) if len(vals) > 1 else None
+    return {"mean": mean, "seeds": len(vals), "sd_pct": sd / mean * 100 if sd is not None and mean else None}
+
+
+def ablation_results(spec: StudySpec, paths: LabPaths) -> dict[str, Any] | None:
+    """2단계 P1 results (:func:`ablation_doc`): the seed mean of the study's metric per input set and, per signal
+    group, the change against the record's set. Up by more than max(5%, 2 × the seed SD of the base set): the group
+    is needed (빼면 나빠짐); down by as much: the model does better without it (빼면 좋아짐); else 차이 작음."""
+
+    from .ledger import _run_rows
+
+    folder = Path(paths.work_root) / "experiments" / f"{spec.name}{ABLATION_SUFFIX}"
+    runs = sorted(p for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []
+    if not runs:
+        return None
+    values: dict[str, dict[int, float]] = {}
+    failed: dict[str, int] = {}
+    meta: dict[str, Any] = {}
+    planned: list[str] = []
+    for exp_dir in runs:
+        config = yaml.safe_load((exp_dir / "experiment.yaml").read_text(encoding="utf-8")) \
+            if (exp_dir / "experiment.yaml").is_file() else {}
+        meta = (config or {}).get("ablation") or meta
+        planned = list(((config or {}).get("data") or {}).get("input_sets") or planned)
+        for r in _run_rows(exp_dir, None):
+            if r["model"] != spec.model or r["target"] != spec.target:
+                continue
+            value = r.get(spec.objective)
+            if r.get("job_status", "ok") != "ok":
+                failed[str(r["input_set"])] = failed.get(str(r["input_set"]), 0) + 1
+            elif value is not None and not pd.isna(value):
+                values.setdefault(str(r["input_set"]), {})[int(r["seed"])] = float(value)
+    base = _seed_stats(values["base"]) if values.get("base") else None
+    sd = (base or {}).get("sd_pct")
+    need = max(5.0, 2 * float(sd)) if sd is not None else 5.0
+    skipped = dict(meta.get("skipped") or {})
+    removed = dict(meta.get("removed") or {})
+    groups = []
+    for key, word in SIGNAL_GROUPS.items():
+        item: dict[str, Any] = {"key": key, "name": word, "removed": removed.get(key), "change_pct": None}
+        name = f"no_{key}"
+        if key in skipped or name not in planned:
+            groups.append({**item, "state": "skip", "reason": skipped.get(key, "이 실험에 없음")})
+            continue
+        if not values.get(name) or base is None:
+            groups.append({**item, "state": "fail" if failed.get(name) else "wait"})
+            continue
+        stats = _seed_stats(values[name])
+        change = (stats["mean"] / base["mean"] - 1) * 100 if base["mean"] else None
+        state = "same" if change is None or abs(change) <= need else ("need" if change > 0 else "drop")
+        groups.append({**item, **stats, "change_pct": change, "state": state})
+    live = [g for g in groups if g["state"] != "skip"]
+    return {"metric": spec.objective, "setting": meta.get("setting"), "base": base, "need_pct": need,
+            "groups": groups, "failed": failed,
+            "done": bool(live) and base is not None and all(g["state"] in ("need", "drop", "same", "fail") for g in live)}
+
+
+def ablation_text(result: dict[str, Any] | None) -> str:
+    """P1 in one line: which groups the model needs, which it does better without, which change little."""
+
+    if not result:
+        return ""
+    words = []
+    for state, label in (("need", "빼면 나빠짐"), ("drop", "빼면 좋아짐"), ("same", "차이 작음")):
+        part = [g for g in result["groups"] if g["state"] == state]
+        if part:
+            part.sort(key=lambda g: -abs(g["change_pct"] or 0))
+            words.append(f"{label}: " + ", ".join(f"{g['name']} {g['change_pct']:+.1f}%" for g in part))
+    waiting = sum(1 for g in result["groups"] if g["state"] == "wait")
+    if waiting:
+        words.append(f"기다리는 묶음 {waiting}개")
+    return " · ".join(words) + f" (기준: ±{result['need_pct']:.0f}%)"
 
 
 # ----------------------------------------------------------------------------- CLI

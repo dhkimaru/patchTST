@@ -89,6 +89,70 @@ def test_estimates_follow_how_long_finished_requests_really_took():
     assert plan[0]["end_at"] == "2026-12-20T21:13" and "1.3" in plan[0]["basis"]
 
 
+def test_spread_and_p1_wait_for_each_studys_decision(monkeypatch):
+    """설정 전파 goes target by target once the study it takes the setting from is adopted (a held study is not
+    spread); P1 goes once its study is adopted or held. What is queued, running or done is not offered again."""
+
+    monkeypatch.setenv("GPUS", "0,1,2,3")
+    rows = [_row("tc", target="TempAct_C", base="g1_virtual_sensor", record={"mean": 0.2, "fit_minutes": 10.0}),
+            _row("nh3"), _row("v29", target="ValveAct_29")]
+    views = board.study_views(rows, [], {})
+    requests = [{"id": "q1", "name": "tc_sp_TempAct_L_cv1_cur", "status": "done", "created": "2026-12-21T01:00:00"},
+                {"id": "q2", "name": "nh3_p1", "status": "queued", "created": "2026-12-21T01:00:00"}]
+    log = [{"kind": "adopt", "target": "tc"}, {"kind": "hold", "target": "nh3"}]
+    ctx = board.proposal_context(views, requests, log)
+    spread = {"action": {"kind": "spread", "pairs": {"tc": ["TempAct_U", "TempAct_L"], "nh3": ["MFCMon_N2-1"],
+                                                       "v29": ["ValveAct_89"]}}}
+    state = board.proposal_state(spread, ctx)
+    assert state["ok"] and state["names"] == ["tc_sp_TempAct_U"] and state["requests"] == 10
+    assert state["minutes"] == pytest.approx(100.0) and "채택을 기다리는 탐색" in state["note"]  # v29 undecided
+    p1 = board.proposal_state({"action": {"kind": "ablation", "studies": ["tc", "nh3", "v29"]}}, ctx)
+    assert p1["ok"] and p1["names"] == ["tc"] and p1["requests"] == 1 and p1["minutes"] == pytest.approx(50.0)
+    none = board.proposal_state({"action": {"kind": "ablation", "studies": ["nh3", "v29"]}}, ctx)
+    assert not none["ok"] and none["status"] == "결정 기다림 1개 · 대기열에 있음 1개" and none["cls"] == "run"
+    held = board.proposal_state({"action": {"kind": "spread", "pairs": {"nh3": ["MFCMon_N2-1"]}}}, ctx)
+    assert not held["ok"] and held["status"] == "보류한 탐색 1개는 하지 않음"
+    assert board.ROLES[hpo.request_label({"name": "tc_sp_TempAct_U_cv2_best"})[0]] == "spread"
+    assert board.ROLES[hpo.request_label({"name": "nh3_p1"})[0]] == "ablation"
+
+
+def test_spread_targets_read_like_studies():
+    folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9 if i < 5 else 1.1, "change_pct": -10.0 if i < 5 else 10.0}
+             for i in range(1, 6)]
+    views = board.study_views([_row("tc", target="TempAct_C", base="g1_virtual_sensor",
+                                    top={"mean": 0.8, "label": "tc_r2", "seeds": 3, "settings": 5},
+                                    ranked=[{"number": 7, "params": {"d_model": 64}}, {"number": 9, "params": {"d_model": 32}}])],
+                              [], {})
+    spreads = [{"name": "tc_sp_TempAct_U", "source": "tc", "target": "TempAct_U", "unit": "℃", "objective": "mae",
+                "record": {"mean": 0.3}, "record_params": {"d_model": 128}, "cv": {"folds": folds}, "requests": []},
+               {"name": "tc_sp_TempAct_L", "source": "tc", "target": "TempAct_L", "cv": None,
+                "requests": [{"id": "q", "status": "running", "name": "tc_sp_TempAct_L_cv1_cur"}]}]
+    out = board.spread_views(spreads, views, {"tc_sp_TempAct_L": {"kind": "hold"}})
+    assert out[0]["title"] == "온도 U 1초 · 온도 C 설정" and out[0]["outcome"]["text"] == "교차검증 4/5 · 채택 권장"
+    assert out[0]["top"] == {"label": "tc_r2"} and out[0]["reference_params"] == {"d_model": 128}  # no source number
+    assert out[1]["outcome"]["text"] == "보류 · 지금 설정 유지" and out[1]["followups"]
+    grid = board.cv_grid(views, [], out)  # studies first (this one is ready for its own check), then unfinished targets
+    assert [(r["title"], r["spread"]) for r in grid] == [("온도 C 1초", False), ("온도 L 전파", True), ("온도 U 전파", True)]
+    assert grid[1]["cells"][0]["state"] == "run" and grid[2]["adopt"] and grid[2]["done"]
+
+
+def test_p1_groups_cover_every_column_and_skip_what_is_already_out():
+    from ald_lab.data.columns import load_column_dictionary
+
+    columns = load_column_dictionary()[0]
+    assert {hpo.signal_group(g, r) for g, r in zip(columns["group"], columns["role"])} == set(hpo.SIGNAL_GROUPS)
+    base = {"task": "virtual_sensor", "data": {"inputs": "all", "exclude_target_family": True}}
+    sets, skipped, removed = hpo.ablation_sets("VG11", "virtual_sensor", base, {"input_set": "default"}, dictionary=columns)
+    assert sets["base"] == "all" and "pressure" in skipped and "no_pressure" not in sets  # the gauges are its family
+    assert all("VG11" not in cols for key, cols in sets.items() if key != "base") and removed["valve"] > 0
+    sets, skipped, _ = hpo.ablation_sets("VG11", "forecast", {"task": "forecast", "data": {"inputs": "all"}},
+                                         {"input_set": "default"}, dictionary=columns)
+    assert "VG11" in sets["no_pressure"] and "PressAct" not in sets["no_pressure"]  # a forecast keeps its own history
+    assert hpo.spread_parts("x1_vs_tempc_sp_MFCMon_L.POS_cv3_best") == {
+        "source": "x1_vs_tempc", "target": "MFCMon_L.POS", "fold": 3, "tag": "best", "name": "x1_vs_tempc_sp_MFCMon_L.POS"}
+    assert hpo.spread_parts("x1_vs_ppos_cycle_cv1_cur") is None
+
+
 def test_outcomes_follow_the_evidence():
     record = {"mean": 1.0, "sd_pct": 3.0}
     assert board.outcome(_row("a", top={"mean": 0.7}))["text"] == "확정 -30.0%"

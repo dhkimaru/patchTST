@@ -71,6 +71,15 @@ def _config(tmp_path: Path, split_path: Path, **overrides) -> Path:
     return path
 
 
+def test_runs_started_in_the_same_second_keep_their_own_folders(tmp_path):
+    """Two runs of one experiment within a second used to share a folder, the second overwriting the first's jobs."""
+
+    from ald_lab.training.runner import new_run_dir
+
+    first, second = new_run_dir(tmp_path / "x"), new_run_dir(tmp_path / "x")
+    assert first != second and first.is_dir() and second.is_dir() and first.parent == second.parent
+
+
 def test_block_average_respects_time_breaks(lab):
     paths, _ = lab
     frame = read_trace_csv(paths.data_root / "standard_trace_002.csv")

@@ -144,3 +144,80 @@ def test_operation_api(study_lab, monkeypatch):
         httpd.shutdown()
         httpd.server_close()
 
+
+
+REPORT_2 = {
+    "id": "t2", "date": "2026-12-20", "title": "전파 보고", "scope": "합성 데이터",
+    "sections": [{"heading": "의미", "text": ["전파와 P1"]}],
+    "proposals": [
+        {"id": "sp", "title": "설정 전파", "why": "다른 대상에도 맞는지",
+         "action": {"kind": "spread", "pairs": {"opsy": ["TempAct_C"]}}},
+        {"id": "p1", "title": "신호 묶음 빼기", "why": "어떤 묶음이 필요한지", "action": {"kind": "ablation", "studies": ["opsy"]}},
+    ],
+}
+
+
+def test_spread_and_p1_from_the_report_to_the_screens(study_lab, lab, tmp_path, monkeypatch):  # noqa: F811
+    from ald_lab import hpo
+    from ald_lab.report import ops
+    from ald_lab.server import Lab, make_handler
+    from ald_lab.training.runner import run_experiment
+
+    from .test_hpo import SMALL
+    from .test_server import _http
+    from .test_training import _config
+
+    paths = study_lab
+    _, split_path = lab
+    more = tmp_path / "more"
+    more.mkdir()
+    run_experiment(_config(more, split_path, targets=["TempAct_C"], seeds=[1, 2], models=[
+        {"name": "patchtst", "params": {**SMALL, "d_model": 8, "d_ff": 16, "stride_seconds": 2}}]),
+        paths, devices=["cpu"])  # the record of the target the study's setting spreads to
+    (board.REPORTS_DIR / "2026-12-20_t2.yaml").write_text(yaml.safe_dump(REPORT_2, allow_unicode=True), encoding="utf-8")
+    server = Lab(paths, examples=False)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(server))
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        _http(port, "/api/settings", {"gpus": "cpu"})
+        props = ops.zones(ops.gather(paths), live=True)["decide-props"]
+        assert "채택 기다림 1개" in props and "결정 기다림 1개" in props and "채택을 기다리는 탐색" in props
+        refused = _http(port, "/api/proposals/queue", {"report": "t2", "ids": ["sp", "p1"]})["error"]
+        assert "채택 기다림" in refused and "결정 기다림" in refused  # both wait for the study's decision
+        _http(port, "/api/decide", {"kind": "adopt", "target": "opsy"})
+        out = _http(port, "/api/proposals/queue", {"report": "t2", "ids": ["sp", "p1"], "undo": True})
+        assert [d["id"] for d in out["done"]] == ["sp", "p1"] and len(out["ids"]) == 11, out["skipped"]
+        queued = {q["name"]: q for q in launch.list_requests(paths.work_root)}
+        assert sorted(queued)[:2] == ["opsy_p1", "opsy_sp_TempAct_C_cv1_best"] and len(queued) == 11
+        assert all(q.get("estimate_minutes") is not None for q in queued.values())  # from the records' training time
+        state = ops.gather(paths)
+        assert not state["error"] and [s["name"] for s in state["spreads"]] == ["opsy_sp_TempAct_C"]
+        zones = ops.zones(state, live=True)
+        assert "전파 1개" in zones["progress-cv"] and "대기열에 있음" in zones["progress-p1"]
+        assert "온도 C" in zones["launch-queue"] and "신호 빼기" in zones["launch-queue"]
+        again = _http(port, "/api/proposals/queue", {"report": "t2", "ids": ["sp", "p1"]})["error"]
+        assert again.count("대기열에 있음 1개") == 2  # not offered twice
+        assert sorted(_http(port, "/api/undo", {"ids": out["ids"]})["undone"]) == sorted(out["ids"])
+        # finished: the target waits for its own 채택 or 보류, and P1 fills the target × group grid
+        (paths.work_root / "experiments" / "opsy_sp_TempAct_C_cv1_cur").mkdir()  # a fold that ran leaves its folder
+        folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9, "change_pct": -10.0} for i in range(1, 6)]
+        monkeypatch.setattr(hpo, "cv_results", lambda spec, paths_: {"metric": "mae", "folds": folds, "verdict": ""}
+                            if spec.name == "opsy_sp_TempAct_C" else None)
+        groups = [{"key": k, "name": w, "removed": 3, "change_pct": c, "state": s, "seeds": 2}
+                  for (k, w), (c, s) in zip(hpo.SIGNAL_GROUPS.items(), [(12.0, "need"), (-8.0, "drop")] + [(1.0, "same")] * 7)]
+        result = {"metric": "mae", "setting": "best", "base": {"mean": 1.0, "seeds": 2, "sd_pct": 1.0}, "need_pct": 5.0,
+                  "groups": groups, "failed": {}, "done": True}
+        monkeypatch.setattr(hpo, "ablation_results", lambda spec, paths_: result)
+        hpo._STATUS_CACHE.clear()
+        zones = ops.zones(ops.gather(paths), live=True)
+        assert "전파 판단 · " in zones["decide-adopt"] and 'data-target="opsy_sp_TempAct_C"' in zones["decide-adopt"]
+        assert "신호 묶음을 하나씩 뺐을 때 오차 변화" in zones["progress-p1"] and "+12.0%" in zones["progress-p1"]
+        assert "빼면 나빠짐: 압력계 +12.0%" in zones["progress-p1"]
+        assert _http(port, "/api/decide", {"kind": "hold", "target": "opsy_sp_TempAct_C"})["entry"]["kind"] == "hold"
+        assert "전파 판단 · " not in ops.zones(ops.gather(paths), live=True)["decide-adopt"]
+        assert "error" in _http(port, "/api/decide", {"kind": "adopt", "target": "nothing_sp_TempAct_C"})
+        assert "error" in _http(port, "/api/decide", {"kind": "adopt", "target": "opsy_sp_TempAct_C_cv1_cur"})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

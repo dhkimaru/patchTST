@@ -531,6 +531,21 @@ def _prepare_entry(cfg: ExperimentConfig, cache: DataCache, split: RunSplit, jou
     return entry.entry_id
 
 
+def new_run_dir(root: Path) -> Path:
+    """A new run folder named by the start second. Two runs of one experiment starting in the same second used to
+    share a folder, and the second overwrote the first's job list, so the first run's record vanished (12-21, seen
+    in the synthetic tests); the second now waits for the next free second."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    while True:
+        exp_dir = root / datetime.now().strftime("%Y%m%d-%H%M%S")
+        try:
+            exp_dir.mkdir()
+            return exp_dir
+        except FileExistsError:
+            time.sleep(0.2)
+
+
 def run_experiment(
     config_path: str | Path,
     paths: LabPaths,
@@ -551,8 +566,7 @@ def run_experiment(
         print(f"  {job.job_id:60s} {job.label}")
     if dry_run:
         return None
-    exp_dir = paths.work_root / "experiments" / cfg.name / datetime.now().strftime("%Y%m%d-%H%M%S")
-    exp_dir.mkdir(parents=True, exist_ok=True)
+    exp_dir = new_run_dir(paths.work_root / "experiments" / cfg.name)
     shutil.copyfile(config_path, exp_dir / "experiment.yaml")
     (exp_dir / "jobs.json").write_text(json.dumps([j.to_dict() for j in jobs], ensure_ascii=False, indent=1,
                                                   default=str))

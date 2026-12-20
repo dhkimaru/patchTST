@@ -432,11 +432,20 @@ class Lab:
             built.append((name, docs, hpo.record_run(spec, self.paths, ledger=ledger) or {}))
         if not built:
             raise launch.LaunchError("넣을 교차검증이 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
+        return {"ids": self.submit_checks(built, gpus, hold), "studies": [n for n, _, _ in built], "skipped": skipped}
+
+    def submit_checks(self, built: list[tuple[str, list[dict[str, Any]], dict[str, Any]]], gpus: str,
+                      hold: float) -> list[str]:
+        """Queue fold experiments (교차검증, 설정 전파), each with its expected time: the seeds train side by side,
+        about one record training each."""
+
+        from . import hpo
+
         records = launch.submit_docs(self.paths.work_root, [d for _, docs, _ in built for d in docs], gpus=gpus,
                                      report=False, data_root=self.paths.data_root, source="dashboard",
                                      hold_seconds=hold)
         place = 0
-        for _, docs, row in built:  # seeds train side by side; about one record training each
+        for _, docs, row in built:
             fit = row.get("fit_minutes")
             for doc in docs:
                 record = records[place]
@@ -444,7 +453,83 @@ class Lab:
                 if fit is not None and math.isfinite(float(fit)):
                     launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
                                           estimate_minutes=round(float(fit) * -(-len(doc["seeds"]) // hpo._workers(gpus)), 2))
-        return {"ids": [r["id"] for r in records], "studies": [n for n, _, _ in built], "skipped": skipped}
+        return [r["id"] for r in records]
+
+    def active_names(self) -> set[str]:
+        return {str(q.get("name")) for q in launch.list_requests(self.paths.work_root, include_hidden=True)
+                if q.get("status") in ("queued", "running") and not q.get("undone")}
+
+    def spread_queue(self, names: list[str], gpus: str, *, seeds: list[int] | None = None,
+                     hold: float = 0) -> dict[str, Any]:
+        """Queue 설정 전파 checks (names ``<study>_sp_<target>``): the study's adopted setting against the target's own
+        record on the 5 folds (10 requests a target), the record collected once for all. A target whose check waits
+        or runs is skipped, and so is one whose record or study cannot build it (with the reason)."""
+
+        from . import hpo
+
+        files = {p.stem: p for p in hpo.study_files()}
+        active = self.active_names()
+        ledger = self.ledger()
+        built, skipped = [], []
+        for name in names:
+            parts = hpo.spread_parts(name)
+            if not parts or parts["fold"] is not None or parts["source"] not in files:
+                skipped.append(f"{name}: 설정을 가져올 탐색을 찾지 못했습니다")
+                continue
+            if any(n.startswith(f"{parts['name']}_cv") for n in active):
+                skipped.append(f"{name}: 설정 전파가 이미 대기열에 있습니다")
+                continue
+            source = hpo.load_study(files[parts["source"]])
+            try:
+                docs = hpo.spread_docs(source, parts["target"], self.paths, seeds=seeds, ledger=ledger)
+                row = hpo.record_run(hpo.spread_spec(source, parts["target"]), self.paths, ledger=ledger) or {}
+            except hpo.StudyError as exc:
+                skipped.append(str(exc))
+                continue
+            built.append((parts["name"], docs, row))
+        if not built:
+            raise launch.LaunchError("넣을 설정 전파가 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
+        return {"ids": self.submit_checks(built, gpus, hold), "names": [n for n, _, _ in built], "skipped": skipped}
+
+    def ablation_queue(self, names: list[str], gpus: str, *, hold: float = 0) -> dict[str, Any]:
+        """Queue 2단계 P1 of the named studies: one request each (the record's input set and the same set without
+        each signal group, seeds 42 and 43) with the adopted setting, or the record's when the study was held."""
+
+        from . import hpo
+
+        files = {p.stem: p for p in hpo.study_files()}
+        decided = {k: e["kind"] for k, e in board.current_decisions(board.decision_log(self.paths.work_root)).items()}
+        active = self.active_names()
+        ledger = self.ledger()
+        docs, rows, skipped = [], [], []
+        for name in names:
+            if name not in files:
+                skipped.append(f"탐색 설정이 없습니다: {name}")
+                continue
+            if f"{name}{hpo.ABLATION_SUFFIX}" in active:
+                skipped.append(f"{name}: 신호 묶음 빼기가 이미 대기열에 있습니다")
+                continue
+            if decided.get(name) not in ("adopt", "hold"):
+                skipped.append(f"{name}: 채택이나 보류를 먼저 정해 주세요")
+                continue
+            spec = hpo.load_study(files[name])
+            try:
+                docs.append(hpo.ablation_doc(spec, self.paths, use_best=decided[name] == "adopt", ledger=ledger))
+            except hpo.StudyError as exc:
+                skipped.append(str(exc))
+                continue
+            rows.append(hpo.record_run(spec, self.paths, ledger=ledger) or {})
+        if not docs:
+            raise launch.LaunchError("넣을 신호 묶음 빼기가 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
+        records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=False, data_root=self.paths.data_root,
+                                     source="dashboard", hold_seconds=hold)
+        for record, row in zip(records, rows):  # the jobs share the GPUs; the baseline job is short
+            fit = row.get("fit_minutes")
+            if fit is not None and math.isfinite(float(fit)):
+                rounds = -(-max(1, int(record.get("n_jobs") or 1) - 1) // hpo._workers(gpus))
+                launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
+                                      estimate_minutes=round(float(fit) * rounds, 2))
+        return {"ids": [r["id"] for r in records], "studies": [d["name"] for d in docs], "skipped": skipped}
 
     def hpo_cvcheck(self, form: dict[str, Any]) -> dict[str, Any]:
         """Queue the cross-validation check of one finished study: the current and the best setting on 5 folds."""
@@ -563,8 +648,8 @@ class Lab:
         return board.write_settings(self.paths.work_root, gpus=form.get("gpus"))
 
     def decide(self, form: dict[str, Any]) -> dict[str, Any]:
-        """채택 · 보류 · 다시 확인 (two more seeds on the same folds) of a study, or ``withdraw`` (되돌리기) of the
-        latest decision on a target."""
+        """채택 · 보류 · 다시 확인 (two more seeds on the same folds) of a study or of a 설정 전파 target
+        (``<study>_sp_<target>``), or ``withdraw`` (되돌리기) of the latest decision on a target."""
 
         from . import hpo
 
@@ -573,11 +658,14 @@ class Lab:
             return {"entry": board.add_decision(self.paths.work_root, "withdraw", target)}
         if kind not in board.STUDY_DECISIONS:
             raise launch.LaunchError(f"알 수 없는 결정입니다: {kind}")
-        if target not in {p.stem for p in hpo.study_files()}:
+        studies = {p.stem for p in hpo.study_files()}
+        spread = hpo.spread_parts(target) if target not in studies else None
+        if target not in studies and not (spread and spread["fold"] is None and spread["source"] in studies):
             raise launch.LaunchError(f"탐색 설정이 없습니다: {target}")
         ids: list[str] = []
         if kind == "recheck":
-            ids = self.cv_queue([target], self.gpus(form), seeds=list(RECHECK_SEEDS), hold=self.hold(form))["ids"]
+            queue = self.spread_queue if spread else self.cv_queue
+            ids = queue([target], self.gpus(form), seeds=list(RECHECK_SEEDS), hold=self.hold(form))["ids"]
         entry = board.add_decision(self.paths.work_root, kind, target, text=str(form.get("text") or ""),
                                    requests=len(ids) or None, ids=ids)
         return {"ids": ids, "entry": entry}
@@ -628,6 +716,12 @@ class Lab:
             try:
                 if kind == "cv_check":
                     out = self.cv_queue(state["names"], gpus, hold=hold)
+                    new, skipped = out["ids"], skipped + out["skipped"]
+                elif kind == "spread":
+                    out = self.spread_queue(state["names"], gpus, hold=hold)
+                    new, skipped = out["ids"], skipped + out["skipped"]
+                elif kind == "ablation":
+                    out = self.ablation_queue(state["names"], gpus, hold=hold)
                     new, skipped = out["ids"], skipped + out["skipped"]
                 elif kind == "studies":
                     new = [r["id"] for r in launch.submit_studies(

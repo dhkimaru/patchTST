@@ -36,8 +36,9 @@ PROGRESS_FILE = PROJECT_ROOT / "configs" / "plan" / "progress.yaml"
 DECISIONS = {"adopt": "채택", "hold": "보류", "recheck": "다시 확인", "report": "보고 확인", "note": "의견",
              "withdraw": "되돌림"}
 STUDY_DECISIONS = ("adopt", "hold", "recheck")
-ACTIONS = ("cv_check", "studies", "experiments", "top")
-CV_REQUESTS = 10  # one study's check: 5 folds × (current, best)
+ACTIONS = ("cv_check", "studies", "experiments", "top", "spread", "ablation")
+CV_REQUESTS = 10  # one study's check: 5 folds × (current, best); a 설정 전파 target the same
+P1_JOBS = 20  # one study's P1: about 10 input sets × 2 seeds (the exact count is known when it is queued)
 GPU_TEXT = re.compile(r"^(cpu|auto|\d+(,\d+)*)$")
 SHORT_NAMES = {"MFCMon_NH3": "NH3", "MFCMon_DCS": "DCS", "ValveAct_29": "밸브 29", "MFCMon_P.POS": "P.POS",
                "MFCMon_L.POS": "L.POS", "APCValveMon": "APC", "VG11": "VG11", "AUXMon_R.PWR": "R.PWR",
@@ -47,7 +48,8 @@ KIND_GROUPS = (("cycle", "가상 센서 · 0.5초 사이클 전용", "사이클 
                ("full05", "가상 센서 · 0.5초 공정 전체", "사이클 밖 MAE"),
                ("full1", "가상 센서 · 1초", "검증 MAE"),
                ("forecast", "미래값 예측", "검증 MAE"))
-ROLES = {"극한 탐색": "search", "상위 5개 확정": "confirm", "교차검증 확인": "cv", "재현 확인": "refcheck"}
+ROLES = {"극한 탐색": "search", "상위 5개 확정": "confirm", "교차검증 확인": "cv", "재현 확인": "refcheck",
+         "전파 확인": "spread", "신호 묶음 빼기": "ablation"}
 
 
 # ----------------------------------------------------------------------------- files under work/lab/
@@ -404,6 +406,56 @@ def study_views(rows: list[dict[str, Any]], requests: list[dict[str, Any]],
     return out
 
 
+def spread_outcome(view: dict[str, Any]) -> dict[str, Any]:
+    """One label per 설정 전파 target, like :func:`outcome`: the decision, then its requests, then the folds."""
+
+    decision = (view.get("decision") or {}).get("kind")
+    states = {q.get("status") for q in view.get("requests") or []}
+    cv = cv_summary(view)
+    done = cv["done"] if cv else 0
+    if decision == "adopt":
+        return {"cls": "good", "text": "채택 · 이 대상도 새 설정", "change": cv["mean"] if cv else None}
+    if decision == "hold":
+        return {"cls": "none", "text": "보류 · 지금 설정 유지", "change": cv["mean"] if cv else None}
+    if "running" in states:
+        return {"cls": "run", "text": f"진행 중 · {done}/5 묶음 끝남", "change": None}
+    if "queued" in states:
+        return {"cls": "wait", "text": f"대기 · {done}/5 묶음 끝남", "change": None}
+    if cv and done >= 5:
+        word = "채택 권장" if cv["adopt"] else "보류 권장"
+        return {"cls": "good" if cv["adopt"] else "warn", "text": f"교차검증 {cv['wins']}/5 · {word}", "change": cv["mean"]}
+    if done:
+        return {"cls": "none", "text": f"{done}/5 묶음 끝남 · 멈춤", "change": None}
+    return {"cls": "none", "text": "결과 없음", "change": None}
+
+
+def spread_views(spreads: list[dict[str, Any]], views: list[dict[str, Any]],
+                 decisions: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every 설정 전파 target as a view like a study's, for the charts and the adoption cards: the source study's
+    setting (the one adopted) tried on another target against that target's own record on the same 5 folds.
+
+    ``reference_params`` is the target's record setting and ``top`` carries only the source's confirmed label, so
+    the settings table compares the two settings while no number of the source is set against the target's."""
+
+    by_name = {v["name"]: v for v in views if "name" in v}
+    out = []
+    for sp in spreads:
+        source = by_name.get(sp["source"]) or {}
+        kind = source.get("kind") or ""
+        target = short_target(sp["target"])
+        title = f"{target} {KIND_WORDS.get(kind, '')}".rstrip() + f" · {short_target(source.get('target', ''))} 설정"
+        view = {**sp, "title": title, "short": f"{target} 전파", "kind": kind, "spread": True,
+                "task": source.get("task"), "source_title": source.get("title") or sp["source"],
+                "decision": decisions.get(sp["name"]), "ranked": source.get("ranked"),
+                "reference_params": sp.get("record_params"),
+                "top": {"label": (source.get("top") or {}).get("label")} if source.get("top") else None,
+                "followups": [{"kind": "교차검증 확인", "status": q.get("status")} for q in sp.get("requests") or []
+                              if q.get("status") in ("queued", "running")]}
+        view["outcome"] = ({"cls": "bad", "text": "읽기 오류", "change": None} if sp.get("error") else spread_outcome(view))
+        out.append(view)
+    return out
+
+
 # ----------------------------------------------------------------------------- schedule (Gantt) and queue lines
 
 def schedule(views: list[dict[str, Any]], requests: list[dict[str, Any]], plan: list[dict[str, Any]],
@@ -535,19 +587,22 @@ def forecast_line(views: list[dict[str, Any]], path: Path | None = None) -> dict
     return {"points": points, "estimate": estimate, "title": str(series.get("title") or ""), "targets": n}
 
 
-def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Per study with a cross-validation check (queued, running or done) or ready for one: the state of each fold."""
+def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]],
+            spreads: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Per study with a cross-validation check (queued, running or done) or ready for one, then per 설정 전파 target
+    (:func:`spread_views`): the state of each fold."""
 
     from .hpo import cv_ready
 
     by_study = study_requests(requests)
     out = []
-    for v in views:
-        if v.get("replaced_by") or not v.get("kind"):
+    for v in [*views, *(spreads or [])]:
+        if v.get("replaced_by") or (not v.get("kind") and not v.get("spread")):
             continue
-        reqs = [q for q in by_study.get(v["name"], []) if q["role"] == "cv"]
+        reqs = (list(v.get("requests") or []) if v.get("spread") else
+                [q for q in by_study.get(v["name"], []) if q["role"] == "cv"])
         folds = {f["fold"]: f for f in (v.get("cv") or {}).get("folds") or []}
-        if not reqs and not folds and not cv_ready(v):
+        if not reqs and not folds and (v.get("spread") or not cv_ready(v)):
             continue
         cells = []
         for k in range(1, 6):
@@ -573,19 +628,22 @@ def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]]) -> list
                 else "대기")
         else:
             verdict = "안 넣음"
-        out.append({"name": v["name"], "title": v["title"], "cells": cells, "verdict": verdict, "detail": detail,
-                    "adopt": bool(summary and summary["adopt"]), "done": bool(summary and summary["done"] >= 5)})
-    out.sort(key=lambda r: (r["done"], not any(c["state"] == "run" for c in r["cells"]), r["title"]))
+        out.append({"name": v["name"], "title": v.get("short") or v["title"], "cells": cells, "verdict": verdict,
+                    "detail": detail, "adopt": bool(summary and summary["adopt"]), "spread": bool(v.get("spread")),
+                    "done": bool(summary and summary["done"] >= 5)})
+    out.sort(key=lambda r: (r["spread"], r["done"], not any(c["state"] == "run" for c in r["cells"]), r["title"]))
     return out
 
 
 def daily_hours(requests: list[dict[str, Any]], now: datetime, days: int = 14) -> list[dict[str, Any]]:
-    """GPU-busy hours per day by kind of request (search, confirmation, check, other) over the last ``days``."""
+    """GPU-busy hours per day by kind of request (search, confirmation, check, 설정 전파, P1, other) over the last
+    ``days``."""
 
     from .hpo import request_label
 
     start = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    out = [{"day": start + timedelta(days=i), "search": 0.0, "confirm": 0.0, "cv": 0.0, "other": 0.0} for i in range(days)]
+    out = [{"day": start + timedelta(days=i), "search": 0.0, "confirm": 0.0, "cv": 0.0, "spread": 0.0, "ablation": 0.0,
+            "other": 0.0} for i in range(days)]
     for q in requests:
         begin = _t(q.get("started"))
         end = _t(q.get("finished")) or (now if q.get("status") == "running" else None)
@@ -605,7 +663,7 @@ def daily_hours(requests: list[dict[str, Any]], now: datetime, days: int = 14) -
 def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]], log: list[dict[str, Any]]) -> dict[str, Any]:
     """What a proposal needs to know whether it can be queued now and how long it would take."""
 
-    from .hpo import cv_candidates, request_label
+    from .hpo import _workers, cv_candidates, request_label
     from .launch import estimate_factor
 
     active: dict[str, str] = {}
@@ -625,7 +683,41 @@ def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]]
     return {"views": {v["name"]: v for v in views if "name" in v}, "active": active, "finished": finished,
             "cv_active": cv_active, "cv_candidates": cv_candidates([v for v in views if "target" in v]),
             "adopted": any(e["kind"] == "adopt" for e in log), "pace": float(np.median(paces)) if paces else None,
-            "factor": estimate_factor(requests)}
+            "factor": estimate_factor(requests), "workers": _workers("auto"),
+            "decided": {k: e["kind"] for k, e in current_decisions(log).items()}}
+
+
+def _fit(ctx: dict[str, Any], name: str) -> float | None:
+    """The record's training minutes of a study (one job), when known."""
+
+    fit = ((ctx["views"].get(name) or {}).get("record") or {}).get("fit_minutes")
+    try:
+        return float(fit) if fit is not None and math.isfinite(float(fit)) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _waiting_note(names: list[str], ctx: dict[str, Any], word: str) -> str:
+    titles = list(dict.fromkeys((ctx["views"].get(n) or {}).get("title") or n for n in names))
+    if not titles:
+        return ""
+    shown = " · ".join(titles[:3]) + (f" 외 {len(titles) - 3}개" if len(titles) > 3 else "")
+    return f"{word}을 기다리는 탐색: {shown} (결정하면 넣을 수 있게 바뀜)"
+
+
+def _gated_state(free: list[str], minutes: list[float | None], requests: int, busy: int, done: int,
+                 waiting: list[str], held: int, ctx: dict[str, Any], out: dict[str, Any], word: str) -> dict[str, Any]:
+    """The state of a proposal whose items each wait for their study's decision (설정 전파, P1)."""
+
+    note = _waiting_note(waiting, ctx, word)
+    if free:
+        total = sum(m for m in minutes if m is not None) if None not in minutes else None
+        return {**out, "ok": True, "names": free, "requests": requests, "minutes": total, "note": note}
+    parts = ([f"대기열에 있음 {busy}개"] if busy else []) + ([f"끝남 {done}개"] if done else []) + (
+        [f"보류한 탐색 {held}개는 하지 않음"] if held else [])
+    if waiting:
+        parts.insert(0, f"{word} 기다림 {len(waiting)}개")
+    return {**out, "status": " · ".join(parts) or "넣을 것 없음", "cls": "run" if busy else "", "note": note}
 
 
 def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -678,6 +770,47 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             return {**out, "ok": True, "names": free, "requests": len(free) * (5 if kind == "top" else 1), "minutes": minutes}
         cls = "run" if any(s.startswith("실행 중") or s == "대기 중" for s in states) else ""
         return {**out, "status": " · ".join(dict.fromkeys(states)) or "넣을 것 없음", "cls": cls}
+    if kind == "spread":  # 설정 전파: a target can go once its study is adopted (a held study is not spread)
+        from .hpo import spread_name
+
+        free, minutes, waiting = [], [], []
+        busy = done = held = 0
+        for source, targets in (action.get("pairs") or {}).items():
+            source = str(source)
+            decided = ctx["decided"].get(source)
+            for target in _as_list(targets):
+                name = spread_name(source, str(target))
+                started = [n for n in [*ctx["active"], *ctx["finished"]] if n.startswith(f"{name}_cv")]
+                if any(n in ctx["active"] for n in started):
+                    busy += 1
+                elif started:
+                    done += 1
+                elif decided == "adopt":
+                    free.append(name)
+                    fit = _fit(ctx, source)
+                    minutes.append(fit * CV_REQUESTS * ctx.get("factor", 1.0) if fit is not None else None)
+                elif decided == "hold":
+                    held += 1
+                else:
+                    waiting.append(source)
+        return _gated_state(free, minutes, CV_REQUESTS * len(free), busy, done, waiting, held, ctx, out, "채택")
+    if kind == "ablation":  # P1: the adopted setting, or the record's when the study was held
+        free, minutes, waiting = [], [], []
+        busy = done = 0
+        for name in (str(n) for n in _as_list(action.get("studies"))):
+            run = f"{name}_p1"
+            if run in ctx["active"]:
+                busy += 1
+            elif run in ctx["finished"] or (ctx["views"].get(name) or {}).get("ablation"):
+                done += 1
+            elif ctx["decided"].get(name) in ("adopt", "hold"):
+                free.append(name)
+                fit = _fit(ctx, name)
+                rounds = -(-P1_JOBS // max(1, int(ctx.get("workers") or 1)))
+                minutes.append(fit * rounds * ctx.get("factor", 1.0) if fit is not None else None)
+            else:
+                waiting.append(name)
+        return _gated_state(free, minutes, len(free), busy, done, waiting, 0, ctx, out, "결정")
     if kind == "experiments":
         names = [str(n) for n in _as_list(action.get("names"))]
         busy = [n for n in names if n in ctx["active"]]

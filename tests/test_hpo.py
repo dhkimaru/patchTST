@@ -773,6 +773,62 @@ def test_cv_check_compares_current_and_best_fold_by_fold(lab, tmp_path, monkeypa
     assert "[교차검증 확인]" in (paths.work_root / "reports" / "hpo_cvc.txt").read_text(encoding="utf-8")
 
 
+def test_spread_and_p1_run_and_read_back(lab, tmp_path, monkeypatch):  # noqa: F811
+    """설정 전파 tries a study's setting on another target against that target's own record, fold by fold; P1 trains
+    the record's input set and the same set without one signal group at a time, under one setting."""
+
+    paths, split_path = lab
+    base = _config(tmp_path, split_path, targets=["VG11", "TempAct_C"], seeds=[1, 2],
+                   models=[{"name": "patchtst", "params": {**SMALL, "d_model": 8, "d_ff": 16, "stride_seconds": 2}}])
+    run_experiment(base, paths, devices=["cpu"])
+    study = _study(tmp_path, base, name="spr", trials=2, enqueue=[], pruner={"kind": "none"},
+                   enqueue_from={"experiment": "synthetic", "min_seeds": 2},
+                   space={"d_model": [8, 16], "window.context_seconds": [12, 16]})
+    hpo.run_study(study, paths, devices=["cpu"])
+    spec = hpo.load_study(study)
+    with pytest.raises(hpo.StudyError):
+        hpo.spread_spec(spec, "VG11")  # the study's own target is its cross-validation, not a spread
+    docs = hpo.spread_docs(spec, "TempAct_C", paths, seeds=[1])
+    assert [d["name"] for d in docs][:2] == ["spr_sp_TempAct_C_cv1_cur", "spr_sp_TempAct_C_cv1_best"] and len(docs) == 10
+    assert docs[0]["targets"] == ["TempAct_C"] and docs[0]["study"] == "hpo_sp:spr" and docs[0]["data"]["inputs"] == "all"
+    assert docs[0]["models"][0]["params"]["d_model"] == 8 and "spr 설정 전파 1" in docs[1]["description"]
+    assert hpo.request_label({"name": "spr_sp_TempAct_C_cv4_best"}) == ("전파 확인", "spr")
+    for doc in docs[:2]:  # fold 1 on the synthetic split (the real folds name real runs)
+        file = tmp_path / f"{doc['name']}.yaml"
+        file.write_text(yaml.safe_dump({**doc, "data": {**doc["data"], "split": str(split_path)}}), encoding="utf-8")
+        run_experiment(file, paths, devices=["cpu"])
+    found = hpo.spread_results(spec, "TempAct_C", paths)
+    assert found["folds"][0]["current"] and found["folds"][0]["best"] and found["verdict"].startswith("1/5")
+    monkeypatch.setattr(hpo, "study_files", lambda folder_=None: [study])
+    ledger = collect_ledger(paths.work_root)
+    assert not main_records(ledger)["experiment"].str.contains("_sp_").any()  # checks stay out of the records
+    status = hpo.spread_status(paths, [], ledger=ledger)
+    assert [(s["source"], s["target"]) for s in status] == [("spr", "TempAct_C")]
+    assert status[0]["record"]["mean"] > 0 and status[0]["unit"] == "℃"
+    current = status[0]["record_params"]  # named like the study's trials: the card compares them key by key
+    assert current["d_model"] == 8 and current["window.context_seconds"] == 16 and current["train.max_epochs"] == 2
+    assert set(hpo._actual(hpo.open_study(spec, paths).trials[1])) - set(current) <= {hpo.INPUT_KEY}
+
+    doc = hpo.ablation_doc(spec, paths, use_best=False, seeds=[1])
+    sets = doc["data"]["input_sets"]
+    assert doc["name"] == "spr_p1" and doc["study"] == "hpo_p1:spr" and doc["ablation"]["setting"] == "cur"
+    assert sets["base"] == "all" and "VG11" in sets["no_pressure"] and "PressAct" not in sets["no_pressure"]
+    assert "ValveAct_29" not in sets["no_valve"] and doc["ablation"]["removed"]["pressure"] >= 2
+    assert hpo.request_label({"name": "spr_p1"}) == ("신호 묶음 빼기", "spr")
+    trimmed = {k: sets[k] for k in ("base", "no_pressure", "no_valve")}
+    file = tmp_path / "spr_p1.yaml"
+    file.write_text(yaml.safe_dump({**doc, "data": {**doc["data"], "split": str(split_path), "input_sets": trimmed}}),
+                    encoding="utf-8")
+    run_experiment(file, paths, devices=["cpu"])
+    result = hpo.ablation_results(spec, paths)
+    groups = {g["key"]: g for g in result["groups"]}
+    assert result["base"]["seeds"] == 1 and result["need_pct"] == 5.0 and result["done"]
+    assert groups["pressure"]["change_pct"] is not None and groups["pressure"]["state"] in ("need", "drop", "same")
+    assert groups["gas"]["state"] == "skip" and groups["gas"]["reason"] == "이 실험에 없음"
+    assert "(기준: ±5%)" in hpo.ablation_text(result)
+    assert not main_records(collect_ledger(paths.work_root))["experiment"].str.endswith("_p1").any()
+
+
 def test_cv_candidates_are_confirmed_gains_without_a_check(lab, tmp_path, monkeypatch):  # noqa: F811
     from ald_lab.report.lab import hpo_html
     from ald_lab.server import Lab

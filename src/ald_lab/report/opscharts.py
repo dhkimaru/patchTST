@@ -1,8 +1,8 @@
 """Charts of the 실험 운영 screens as inline SVG (no script, both themes through CSS classes).
 
 Every chart has one axis, labels only where they help, and a text label on each status color. Colors come from
-the report's tokens: ``--s1`` search, ``--s2`` top-5 confirmation, ``--s3`` cross-validation, ``--good`` /
-``--warning`` for states (with words next to them).
+the report's tokens: ``--s1`` search, ``--s2`` top-5 confirmation, ``--s3`` cross-validation, ``--s4`` reproduction,
+``--s5`` 설정 전파, ``--s6`` 2단계 P1 (신호 묶음 빼기), ``--good`` / ``--warning`` for states (with words next to them).
 """
 
 from __future__ import annotations
@@ -14,7 +14,10 @@ from html import escape
 from typing import Any
 
 WEEKDAYS = "월화수목금토일"
-ROLE_CLASS = {"search": "o-search", "confirm": "o-confirm", "cv": "o-cv", "refcheck": "o-ref"}
+ROLE_CLASS = {"search": "o-search", "confirm": "o-confirm", "cv": "o-cv", "refcheck": "o-ref", "spread": "o-spread",
+              "ablation": "o-abl"}
+P1_HEAD = {"pressure": "압력계", "temp": "온도 실측", "heater": "히터·제어", "gas": "가스 유량", "valve": "밸브", "rf": "RF",
+           "apc": "APC", "recipe": "레시피 설정", "aux": "보조 계측"}
 
 
 def _e(value: Any) -> str:
@@ -346,17 +349,19 @@ def cv_cells(rows: list[dict[str, Any]], *, width: int = 344, label_w: int = 104
 
 
 def fold_dumbbell(folds: list[dict[str, Any]], unit: str, *, metric: str = "MAE", width: int = 330) -> str:
-    """Current (gray) and new (blue) setting per fold and their mean, with the change in % at the right."""
+    """Current (gray) and new (blue) setting per fold and the mean of their MAE, with the change in % at the right.
+    The mean row is the change of the fold-mean MAE; the verdict uses the mean of the per-fold changes, which can
+    differ when one fold's error is much larger (12-20), so the row says MAE 평균."""
 
     rows = [(f"묶음 {i + 1}", f["current"], f["best"]) for i, f in enumerate(folds)
             if f.get("current") is not None and f.get("best") is not None]
     if not rows:
         return ""
-    rows.append(("평균", sum(r[1] for r in rows) / len(rows), sum(r[2] for r in rows) / len(rows)))
+    rows.append(("MAE 평균", sum(r[1] for r in rows) / len(rows), sum(r[2] for r in rows) / len(rows)))
     values = [v for r in rows for v in r[1:]]
     span = max(values) - min(values) or abs(max(values)) * 0.1 or 1.0
     lo, hi = min(values) - span * 0.15, max(values) + span * 0.15
-    left, right, top, pitch = 60, 54, 26, 27
+    left, right, top, pitch = 70, 54, 26, 27
     k = (width - left - right) / (hi - lo)
 
     def x(v: float) -> float:
@@ -370,7 +375,7 @@ def fold_dumbbell(folds: list[dict[str, Any]], unit: str, *, metric: str = "MAE"
         out.append(txt(x(v), base + 15, f"{v:.3g}", "o-m", "middle"))
     for i, (lab, cur, new) in enumerate(rows):
         yy = top + i * pitch + 8
-        mean = lab == "평균"
+        mean = lab == "MAE 평균"
         if mean:
             out.append(f'<line class="o-axis" x1="{left - 50}" x2="{width - 10}" y1="{yy - 13}" y2="{yy - 13}"/>')
         out.append(txt(left - 10, yy + 4, lab, "o-b" if mean else "o-t", "end"))
@@ -386,7 +391,8 @@ def fold_dumbbell(folds: list[dict[str, Any]], unit: str, *, metric: str = "MAE"
 
 
 def daily_stack(days: list[dict[str, Any]], *, width: int = 700, height: int = 170) -> str:
-    """GPU-busy hours per day, stacked by kind (search, confirmation, check, other), on a 0~24 h axis."""
+    """GPU-busy hours per day, stacked by kind (search, confirmation, check, 설정 전파, P1, other), on a 0~24 h
+    axis."""
 
     left, right, top, bottom = 30, 8, 10, 26
     plot = height - top - bottom
@@ -403,7 +409,8 @@ def daily_stack(days: list[dict[str, Any]], *, width: int = 700, height: int = 1
     for i, d in enumerate(days):
         cx = left + slot * (i + 0.5)
         acc = 0.0
-        for key, cls in (("search", "o-search"), ("confirm", "o-confirm"), ("cv", "o-cv"), ("other", "o-nonefill")):
+        for key, cls in (("search", "o-search"), ("confirm", "o-confirm"), ("cv", "o-cv"), ("spread", "o-spread"),
+                         ("ablation", "o-abl"), ("other", "o-nonefill")):
             h = float(d.get(key) or 0)
             if h <= 0:
                 continue
@@ -413,3 +420,40 @@ def daily_stack(days: list[dict[str, Any]], *, width: int = 700, height: int = 1
         if i % max(1, len(days) // 7) == 0 or i == len(days) - 1:
             out.append(txt(cx, height - bottom + 16, f"{d['day']:%m-%d}", "o-m", "middle"))
     return _svg(width, height, out, "날짜별 GPU 사용 시간")
+
+
+def ablation_grid(rows: list[dict[str, Any]], *, width: int = 1128) -> str:
+    """2단계 P1: per study (row) and signal group (column) how the error changes when the group is left out, written
+    in the cell. Blue: the model needs the group (빼면 나빠짐); green: it does better without it (빼면 좋아짐);
+    outlined: within the seed noise (차이 작음); dashed: waiting; "-": the group is not among the inputs."""
+
+    keys = list(P1_HEAD)
+    label_w = int(min(230, max(120, max((text_width(r["title"], 12) for r in rows), default=0) + 16)))
+    cw = (width - label_w - 6) / len(keys)
+    ch, pitch, top = 24, 30, 26
+    out = [txt(label_w + j * cw + cw / 2, 15, P1_HEAD[k], "o-m", "middle") for j, k in enumerate(keys)]
+    for i, row in enumerate(rows):
+        y = top + i * pitch
+        out.append(txt(label_w - 10, y + ch / 2 + 4, row["title"], "o-t", "end"))
+        groups = {g["key"]: g for g in row.get("groups") or []}
+        for j, key in enumerate(keys):
+            g = groups.get(key) or {"state": "wait", "name": P1_HEAD[key]}
+            x, w, cx = label_w + j * cw + 3, cw - 6, label_w + j * cw + cw / 2
+            state = g["state"]
+            if state == "skip":
+                out.append(f'<g><title>{_e(g.get("name"))}: {_e(g.get("reason") or "입력에 없음")}</title>'
+                           + txt(cx, y + ch / 2 + 4, "-", "o-m", "middle") + "</g>")
+                continue
+            change = g.get("change_pct")
+            word = {"wait": "대기", "fail": "실패"}.get(state) or (
+                "-" if change is None else f"{change:+.1f}%" if abs(change) < 10 else f"{change:+.0f}%")
+            cls = {"need": "o-need", "drop": "o-drop", "wait": "o-cell o-dashed"}.get(state, "o-cell")
+            tip = f"{g.get('name')}"
+            if g.get("removed"):
+                tip += f" · 컬럼 {g['removed']}개 뺌"
+            if change is not None:
+                tip += f" · 기록 입력 대비 {change:+.1f}% (seed {g.get('seeds', '?')}개)"
+            out.append(f'<g><title>{_e(tip)}</title><rect class="{cls}" x="{x:.1f}" y="{y}" width="{w:.1f}" '
+                       f'height="{ch}" rx="3"/>'
+                       + txt(cx, y + ch / 2 + 4, word, "o-b" if state in ("need", "drop") else "o-m", "middle") + "</g>")
+    return _svg(width, top + len(rows) * pitch + 2, out, "신호 묶음을 하나씩 뺐을 때 오차 변화")
