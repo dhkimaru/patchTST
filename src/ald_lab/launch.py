@@ -995,6 +995,33 @@ def remaining_minutes(q: dict[str, Any]) -> float | None:
     return pace[1] if pace else None
 
 
+def estimate_factor(requests: list[dict[str, Any]], *, last: int = 20, least: int = 3) -> float:
+    """How many times its ``estimate_minutes`` a finished request really took: the median of the latest ``last``
+    finished requests, kept within 1 to 3 (1 until ``least`` are known).
+
+    Estimates count only the record's training time; loading the run data, the task baseline, evaluation and a new
+    setting that trains slower come on top (12-20: three cross-validation checks took 1.2~1.8 times their estimate)."""
+
+    done = sorted((q for q in requests if q.get("status") == "done" and not q.get("undone") and not q.get("smoke")
+                   and q.get("estimate_minutes") and q.get("started") and q.get("finished")),
+                  key=lambda q: str(q["finished"]), reverse=True)
+    ratios: list[float] = []
+    for q in done[:last]:
+        try:
+            took = (datetime.fromisoformat(q["finished"]) - datetime.fromisoformat(q["started"])).total_seconds() / 60
+            estimate = float(q["estimate_minutes"])
+        except (TypeError, ValueError):
+            continue
+        if took > 0 and estimate > 0:
+            ratios.append(took / estimate)
+    if len(ratios) < least:
+        return 1.0
+    ratios.sort()
+    mid = len(ratios) // 2
+    median = ratios[mid] if len(ratios) % 2 else (ratios[mid - 1] + ratios[mid]) / 2
+    return min(3.0, max(1.0, median))
+
+
 def remaining_text(q: dict[str, Any]) -> str:
     """'작업당 평균 … · 예상 남은 시간 …' for a running request at its pace so far (wall time per finished job)."""
 

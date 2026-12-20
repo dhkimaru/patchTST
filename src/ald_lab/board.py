@@ -606,6 +606,7 @@ def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]]
     """What a proposal needs to know whether it can be queued now and how long it would take."""
 
     from .hpo import cv_candidates, request_label
+    from .launch import estimate_factor
 
     active: dict[str, str] = {}
     cv_active, finished = set(), set()
@@ -623,7 +624,8 @@ def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]]
              if (v.get("progress") or {}).get("per_trial_min")]
     return {"views": {v["name"]: v for v in views if "name" in v}, "active": active, "finished": finished,
             "cv_active": cv_active, "cv_candidates": cv_candidates([v for v in views if "target" in v]),
-            "adopted": any(e["kind"] == "adopt" for e in log), "pace": float(np.median(paces)) if paces else None}
+            "adopted": any(e["kind"] == "adopt" for e in log), "pace": float(np.median(paces)) if paces else None,
+            "factor": estimate_factor(requests)}
 
 
 def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -643,7 +645,7 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         if names:
             fits = [((ctx["views"].get(n) or {}).get("record") or {}).get("fit_minutes") for n in names]
             known = [float(f) for f in fits if f is not None and math.isfinite(float(f))]
-            minutes = sum(known) * CV_REQUESTS if len(known) == len(fits) else None
+            minutes = sum(known) * CV_REQUESTS * ctx.get("factor", 1.0) if len(known) == len(fits) else None
             return {**out, "ok": True, "names": names, "requests": CV_REQUESTS * len(names), "minutes": minutes}
         waiting = [n for n in want if n in ctx["cv_active"]]
         if waiting:

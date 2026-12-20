@@ -8,7 +8,7 @@ cumulative records (``enqueue_from``), so the saturation curve starts where the 
   ALD cycles and the cycle-only model (g1_virtual_sensor_res05_cycleonly) on the MAE inside them. The pair's MAE is
   the row-weighted sum of the two parts, so the two searches together optimize the pair.
   Targets: NH3, 밸브 29, DCS, APC, VG11, P.POS, R.PWR.
-- 가상 센서 1 s (base g1_virtual_sensor): 온도 C.
+- 가상 센서 1 s (base g1_virtual_sensor): 온도 C, 매처 L.POS (12-20 추가).
 
     python scripts/hpo_studies.py            # → configs/hpo/x1_*.yaml (overwrites)
     ald-queue submit configs/hpo/x1_vs_nh3_cycle.yaml
@@ -91,7 +91,7 @@ VS_COMMON = {
 }
 VS_PAIR = {"nh3": "MFCMon_NH3", "v29": "ValveAct_29", "dcs": "MFCMon_DCS", "apc": "APCValveMon", "vg11": "VG11",
            "ppos": "MFCMon_P.POS", "rpwr": "AUXMon_R.PWR"}
-VS_1S = {"tempc": "TempAct_C"}
+VS_1S = {"tempc": "TempAct_C", "lpos": "MFCMon_L.POS"}  # L.POS added 12-20: the weakest virtual sensor not yet searched
 
 
 def study(name: str, target: str, base: str, objective: str, common: dict, ref_experiment: str,

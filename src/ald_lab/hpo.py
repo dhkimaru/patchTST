@@ -1560,8 +1560,10 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
     task's, marked), another request's from its ``estimate_minutes``; after a request of unknown length the later
     times are left open."""
 
-    from .launch import remaining_minutes, run_order
+    from .launch import estimate_factor, remaining_minutes, run_order
 
+    factor = estimate_factor(requests)
+    measured = f" × {factor:.1f} (끝난 요청의 실제 시간으로 보정)" if factor > 1.0 else ""
     by_request = {r["request"]: r for r in rows if r.get("request")}
     by_name = {r["name"]: r for r in rows if "name" in r}
     paces: dict[str, list[float]] = {}
@@ -1590,12 +1592,12 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
                 minutes = float(np.median(same or every)) * max(0, row["budget"] - row["finished"])
                 item["basis"] = "같은 과제 탐색의 속도로 계산" if same else "다른 과제 탐색의 속도를 빌린 추정"
             elif q.get("estimate_minutes") is not None:
-                minutes = float(q["estimate_minutes"])
-                item["basis"] = "기록의 학습 시간으로 추정"
+                minutes = float(q["estimate_minutes"]) * factor
+                item["basis"] = "기록의 학습 시간으로 추정" + measured
             elif kind == "재현 확인" and study in by_name and (by_name[study].get("record") or {}).get("fit_minutes"):
                 fit = float(by_name[study]["record"]["fit_minutes"])  # seeds train side by side, one per GPU
-                minutes = fit * -(-int(q.get("n_jobs") or 1) // _workers(q.get("gpus")))
-                item["basis"] = "기록의 학습 시간으로 추정"
+                minutes = fit * -(-int(q.get("n_jobs") or 1) // _workers(q.get("gpus"))) * factor
+                item["basis"] = "기록의 학습 시간으로 추정" + measured
         if minutes is None or not known:
             known = False
         else:

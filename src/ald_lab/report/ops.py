@@ -914,7 +914,8 @@ def z_pick_cv(state: dict[str, Any], live: bool) -> str:
             continue
         change = board._pct((v.get("top") or {}).get("mean"), (v.get("record") or {}).get("mean"))
         fit = (v.get("record") or {}).get("fit_minutes")
-        minutes = float(fit) * board.CV_REQUESTS if fit is not None and math.isfinite(float(fit)) else None
+        minutes = (float(fit) * board.CV_REQUESTS * ctx.get("factor", 1.0)
+                   if fit is not None and math.isfinite(float(fit)) else None)
         summary = board.cv_summary(v)
         if summary and summary["done"] >= 5:
             state_cell = st("good" if summary["adopt"] else "warn", f"{summary['wins']}/5 · {'채택 권장' if summary['adopt'] else '보류 권장'}")

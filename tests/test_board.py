@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from ald_lab import board, launch
+from ald_lab import board, hpo, launch
 
 
 def test_withdraw_takes_back_only_the_latest_decision(tmp_path):
@@ -67,6 +67,26 @@ def test_proposals_know_whether_and_how_long():
     assert board.proposal_state({"after": "adopt", "action": {"kind": "experiments", "names": ["x"]}, "hours": 1},
                                 ctx)["ok"]  # after any adoption
     assert board.hours_text(None) == "시간 모름" and board.hours_text(45) == "약 45분" and board.hours_text(600) == "약 10시간"
+
+
+def test_estimates_follow_how_long_finished_requests_really_took():
+    def done(i, took, estimate=10.0, **extra):
+        start = datetime(2026, 12, 20, 13, 0) + timedelta(hours=i)
+        return {"id": f"d{i}", "name": f"s_cv{i}_cur", "status": "done", "estimate_minutes": estimate,
+                "started": start.isoformat(), "finished": (start + timedelta(minutes=took)).isoformat(), **extra}
+
+    assert launch.estimate_factor([done(0, 15), done(1, 15)]) == 1.0  # too few to tell
+    finished = [done(0, 12), done(1, 14), done(2, 16), done(3, 99, smoke=True), done(4, 99, undone=True), done(5, 5)]
+    assert launch.estimate_factor(finished) == pytest.approx(1.3)  # median of 1.2 1.4 1.6 0.5; smoke and undone left out
+    assert launch.estimate_factor([done(i, 5) for i in range(3)]) == 1.0  # never shorter than the record's training
+    assert launch.estimate_factor([done(i, 100) for i in range(3)]) == 3.0  # capped
+    views = board.study_views([_row("gain", top={"mean": 0.8, "label": "gain_r1", "seeds": 3, "settings": 5})], [], {})
+    ctx = board.proposal_context(views, finished, [])
+    assert ctx["factor"] == pytest.approx(1.3)
+    assert board.proposal_state({"action": {"kind": "cv_check", "studies": "confirmed"}}, ctx)["minutes"] == pytest.approx(78.0)
+    queued = {"id": "q1", "name": "gain_cv1_cur", "status": "queued", "created": "2026-12-20T20:00:00", "estimate_minutes": 10.0}
+    plan = hpo.queue_plan([], [*finished, queued], datetime(2026, 12, 20, 21, 0))
+    assert plan[0]["end_at"] == "2026-12-20T21:13" and "1.3" in plan[0]["basis"]
 
 
 def test_outcomes_follow_the_evidence():
