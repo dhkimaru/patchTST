@@ -90,6 +90,36 @@ def test_screens_follow_the_study_and_the_report(study_lab, monkeypatch):
     assert "다시 확인 끝남" in adopt and 'data-kind="adopt"' in adopt and 'data-kind="recheck"' not in adopt
 
 
+def test_a_batch_leaves_out_only_the_study_it_cannot_queue(study_lab, tmp_path, monkeypatch):
+    """Checks are built and validated study by study: a setting the queue refuses keeps that study out, with its
+    name and reason, and the others go in (12-21: one refused setting kept a whole batch of checks out)."""
+
+    from ald_lab import hpo
+    from ald_lab.server import Lab
+
+    paths = study_lab
+    study = hpo.study_files()[0]
+    other = tmp_path / "opsy2.yaml"
+    other.write_text(yaml.safe_dump({**yaml.safe_load(study.read_text(encoding="utf-8")), "name": "opsy2"},
+                                    allow_unicode=True), encoding="utf-8")
+    monkeypatch.setattr(hpo, "study_files", lambda folder_=None: [study, other])
+    real = hpo.cv_check_docs
+
+    def checks(spec, paths_, **kw):
+        if spec.name != "opsy2":
+            return real(spec, paths_, **kw)
+        docs = real(hpo.load_study(study), paths_, **kw)
+        for doc in docs:
+            doc["name"] = doc["name"].replace("opsy", "opsy2", 1)
+        docs[1]["models"][0]["params"].update(d_model=30, n_heads=4)  # a setting the model cannot build
+        return docs
+
+    monkeypatch.setattr(hpo, "cv_check_docs", checks)
+    out = Lab(paths, examples=False).cv_queue(["opsy2", "opsy"], "cpu")
+    assert out["studies"] == ["opsy"] and len(out["ids"]) == 10
+    assert len(out["skipped"]) == 1 and out["skipped"][0].startswith("opsy2: patchtst: d_model 30")
+
+
 def test_operation_api(study_lab, monkeypatch):
     from ald_lab.report import ops
     from ald_lab.server import Lab, make_handler
@@ -112,6 +142,9 @@ def test_operation_api(study_lab, monkeypatch):
         assert len(queued) == 10 and all(q["gpus"] == "cpu" and launch.held_seconds(q) > 0 for q in queued)
         decisions = _http(port, "/api/decisions")
         assert decisions["reports"][0]["confirmed"]["text"] == "좋아요" and decisions["notes"][0]["text"] == "좋아요"
+        assert "채택 뒤" in decisions["reports"][0]["confirmed"]["skipped"][0]  # kept, and shown on the card
+        acts = ops.zones(ops.gather(paths), live=True)["decide-acts"]
+        assert "건너뜀 1건" in acts and "채택 뒤" in acts
         assert sorted(_http(port, "/api/undo", {"ids": out["ids"]})["undone"]) == sorted(out["ids"])
         assert not launch.list_requests(paths.work_root)
         _http(port, "/api/decide", {"kind": "withdraw", "target": "report:t1"})

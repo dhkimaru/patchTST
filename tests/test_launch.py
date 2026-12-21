@@ -43,6 +43,12 @@ def test_values_and_combinations():
         {"name": "patchtst", "params": {"n_heads": 4}, "grid": {"d_model": [16, 30], "patch_seconds": [8, 32]}}]}
     problems = launch.check_combinations(bad)
     assert any("d_model 30" in p for p in problems) and any("patch 32초" in p for p in problems)
+    # train.* keys set the training: no warmup is fine, a warmup as long as the training is not (12-21)
+    trained = {"window": {"context_seconds": 16}, "models": [
+        {"name": "patchtst", "params": {"patch_seconds": 8, "train.warmup_epochs": 0, "train.max_epochs": 40}}]}
+    assert not launch.check_combinations(trained)
+    trained["models"][0]["params"]["train.warmup_epochs"] = 40
+    assert launch.check_combinations(trained) == ["warmup이 최대 epoch보다 깁니다"]
     # every model's defaults are valid values of its own settings
     for task in ("forecast", "thickness"):
         for model in launch.MODELS_BY_TASK[task]:

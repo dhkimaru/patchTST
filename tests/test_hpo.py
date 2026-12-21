@@ -744,11 +744,13 @@ def test_cv_check_compares_current_and_best_fold_by_fold(lab, tmp_path, monkeypa
     base = _ledger_reference(tmp_path, split_path, paths)  # current setting, seeds 1 and 2
     study = _study(tmp_path, base, name="cvc", trials=2, enqueue=[], pruner={"kind": "none"},
                    enqueue_from={"experiment": "synthetic", "min_seeds": 2},
-                   space={"d_model": [8, 16], "window.context_seconds": [12, 16]})
+                   space={"d_model": [8, 16], "window.context_seconds": [12, 16], "train.warmup_epochs": [0]})
     hpo.run_study(study, paths, devices=["cpu"])
     spec = hpo.load_study(study)
     docs = hpo.cv_check_docs(spec, paths, seeds=[1])
     assert [d["name"] for d in docs][:2] == ["cvc_cv1_cur", "cvc_cv1_best"] and len(docs) == 10
+    # a best setting without warmup passes the queue's check (12-21: it was refused as "0보다 커야 합니다")
+    assert docs[1]["models"][0]["params"]["train.warmup_epochs"] == 0 and not launch.check_combinations(docs[1])
     assert docs[0]["data"]["split"] == "split_v2_cv1" and docs[0]["study"] == "hpo_cv:cvc"
     assert docs[0]["models"][0]["params"]["d_model"] == 8  # the record's setting
     assert hpo.request_label({"name": "cvc_cv3_best"}) == ("교차검증 확인", "cvc")

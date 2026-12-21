@@ -306,15 +306,9 @@ def materialize(params: dict[str, Any], context_seconds: float) -> tuple[dict[st
 
 
 def trial_problems(model: str, params: dict[str, Any], context_seconds: float) -> list[str]:
-    from .models.constraints import combo_problems
+    from .models.constraints import job_problems
 
-    model_params = {k: v for k, v in params.items() if not k.startswith("train.") and k != "residual"}
-    problems = combo_problems(model, model_params, context_seconds)
-    epochs = params.get("train.max_epochs")
-    warm = params.get("train.warmup_epochs")
-    if epochs is not None and warm is not None and int(warm) >= int(epochs):
-        problems.append("warmup이 최대 epoch보다 깁니다")
-    return problems
+    return job_problems(model, params, context_seconds)
 
 
 def with_context(cfg: Any, context_seconds: float) -> Any:

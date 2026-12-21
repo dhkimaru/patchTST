@@ -29,3 +29,19 @@ def combo_problems(name: str, params: dict[str, Any], context_seconds: float) ->
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value <= 0 and not key.endswith("dropout"):
             problems.append(f"{name}: {key}는 0보다 커야 합니다 ({value})")
     return problems
+
+
+def job_problems(name: str, params: dict[str, Any], context_seconds: float) -> list[str]:
+    """:func:`combo_problems` for a job's params as the runner reads them: ``train.*`` keys set the training (a
+    warmup of 0 epochs is fine) and ``residual`` the target scaling, so only the other keys build the model; a
+    warmup as long as the training is refused.
+
+    The queue checked every key as a model setting, so a best setting with ``train.warmup_epochs: 0`` was refused
+    ("0보다 커야 합니다") and every cross-validation check holding one was left out of the queue (12-21)."""
+
+    model = {k: v for k, v in params.items() if not k.startswith("train.") and k != "residual"}
+    problems = combo_problems(name, model, context_seconds)
+    epochs, warmup = params.get("train.max_epochs"), params.get("train.warmup_epochs")
+    if epochs is not None and warmup is not None and int(warmup) >= int(epochs):
+        problems.append("warmup이 최대 epoch보다 깁니다")
+    return problems

@@ -305,6 +305,9 @@ ssh -L 8501:localhost:5273 <계정>@<서버 주소> -p <SSH 포트>
 - **다시 확인 · seed 2개 더**는 같은 5묶음을 seed 45 · 46으로 더 학습한다(요청 10건). 끝나면 seed 5개로 다시 판정한 채택 판단 카드가
   다시 올라온다(이때는 다시 확인 버튼이 없다).
 - 교차검증 버튼은 상위 5개 확정이 기록보다 나은 탐색에만 있다. 대기열에서 필요 없는 교차검증은 **빼기**로 한꺼번에 뺀다(같은 탐색의 요청 10건이 한 줄).
+- **제안대로 넣기**에서 들어가지 못한 것은 보고 카드 아래 **건너뜀 N건**에 탐색 이름과 이유로 남는다(알림에는 앞의 두 개만).
+  여러 탐색을 한 번에 넣을 때는 탐색마다 따로 검사해, 넣을 수 없는 탐색만 빠지고 나머지는 들어간다. 12-21까지는 넣기 전 검사가
+  `train.warmup_epochs: 0`(warmup 없음)을 잘못된 값으로 보고, 그런 설정이 하나라도 있으면 교차검증 묶음 전체를 넣지 않았다.
 - 실험 종료 보고 파일 형식(`configs/plan/reports/<날짜>_<이름>.yaml`): `id`, `date`, `title`, `scope`,
   `sections`(heading · text · bullets · chart `{kind: bars, items: [[이름, 변화 %], …]}`),
   `proposals`(id · title · short · why · `action: {kind: cv_check | studies | experiments | top, …}` · `after: adopt` · status · hours),

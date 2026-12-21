@@ -423,11 +423,11 @@ class Lab:
             if name in active:
                 skipped.append(f"{name}: 교차검증이 이미 대기열에 있습니다")
                 continue
-            spec = hpo.load_study(files[name])
             try:
-                docs = hpo.cv_check_docs(spec, self.paths, seeds=seeds, ledger=ledger)
-            except hpo.StudyError as exc:
-                skipped.append(str(exc))
+                spec = hpo.load_study(files[name])
+                docs = _planned(hpo.cv_check_docs(spec, self.paths, seeds=seeds, ledger=ledger))
+            except ValueError as exc:  # StudyError, LaunchError: this study only
+                skipped.append(_named(name, exc))
                 continue
             built.append((name, docs, hpo.record_run(spec, self.paths, ledger=ledger) or {}))
         if not built:
@@ -479,12 +479,12 @@ class Lab:
             if any(n.startswith(f"{parts['name']}_cv") for n in active):
                 skipped.append(f"{name}: 설정 전파가 이미 대기열에 있습니다")
                 continue
-            source = hpo.load_study(files[parts["source"]])
             try:
-                docs = hpo.spread_docs(source, parts["target"], self.paths, seeds=seeds, ledger=ledger)
+                source = hpo.load_study(files[parts["source"]])
+                docs = _planned(hpo.spread_docs(source, parts["target"], self.paths, seeds=seeds, ledger=ledger))
                 row = hpo.record_run(hpo.spread_spec(source, parts["target"]), self.paths, ledger=ledger) or {}
-            except hpo.StudyError as exc:
-                skipped.append(str(exc))
+            except ValueError as exc:  # StudyError, LaunchError: this target only
+                skipped.append(_named(name, exc))
                 continue
             built.append((parts["name"], docs, row))
         if not built:
@@ -512,11 +512,12 @@ class Lab:
             if decided.get(name) not in ("adopt", "hold"):
                 skipped.append(f"{name}: 채택이나 보류를 먼저 정해 주세요")
                 continue
-            spec = hpo.load_study(files[name])
             try:
-                docs.append(hpo.ablation_doc(spec, self.paths, use_best=decided[name] == "adopt", ledger=ledger))
-            except hpo.StudyError as exc:
-                skipped.append(str(exc))
+                spec = hpo.load_study(files[name])
+                docs += _planned([hpo.ablation_doc(spec, self.paths, use_best=decided[name] == "adopt",
+                                                         ledger=ledger)])
+            except ValueError as exc:  # StudyError, LaunchError: this study only
+                skipped.append(_named(name, exc))
                 continue
             rows.append(hpo.record_run(spec, self.paths, ledger=ledger) or {})
         if not docs:
@@ -743,7 +744,8 @@ class Lab:
         if wanted and not done:
             raise launch.LaunchError("넣지 못했습니다: " + " / ".join(skipped))
         entry = board.add_decision(self.paths.work_root, "report", f"report:{rid}", text=str(form.get("memo") or ""),
-                                   proposals=[d["id"] for d in done], requests=len(ids) or None, ids=ids)
+                                   proposals=[d["id"] for d in done], requests=len(ids) or None, ids=ids,
+                                   skipped=skipped)
         return {"ids": ids, "done": done, "skipped": skipped, "entry": entry}
 
     def ids(self, form: dict[str, Any]) -> list[str]:
@@ -751,6 +753,21 @@ class Lab:
         if not isinstance(values, list) or not values:
             raise launch.LaunchError("요청을 하나 이상 고르세요")
         return [str(v) for v in values]
+
+
+def _planned(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``docs`` once each passed the queue's own check (:func:`launch.plan_jobs`). Checked per study, a batch queues
+    the studies that pass and lists the others with the reason; checked all at once, one bad setting kept the whole
+    batch out of the queue (12-21: 14 cross-validation checks refused for one study's warmup of 0 epochs)."""
+
+    for doc in docs:
+        launch.plan_jobs(doc)
+    return docs
+
+
+def _named(name: str, exc: Exception) -> str:
+    text = str(exc)
+    return text if text.startswith(name) else f"{name}: {text}"
 
 
 def meta_gpus() -> list[str]:

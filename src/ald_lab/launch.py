@@ -321,7 +321,7 @@ def docs_from_form(form: dict[str, Any]) -> list[dict[str, Any]]:
 def check_combinations(doc: dict[str, Any]) -> list[str]:
     """Settings the models would reject, found before anything is queued (a search drops them by itself)."""
 
-    from .models.constraints import combo_problems
+    from .models.constraints import job_problems
 
     problems = []
     context = float((doc.get("window") or {}).get("context_seconds", 192))
@@ -332,7 +332,7 @@ def check_combinations(doc: dict[str, Any]) -> list[str]:
         params, grid = item.get("params") or {}, item.get("grid") or {}
         keys = list(grid)
         for combo in itertools.product(*(grid[k] for k in keys)) or [()]:
-            problems += combo_problems(item["name"], {**params, **dict(zip(keys, combo))}, context)
+            problems += job_problems(item["name"], {**params, **dict(zip(keys, combo))}, context)
     return list(dict.fromkeys(problems))
 
 

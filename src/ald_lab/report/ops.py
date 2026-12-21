@@ -627,7 +627,19 @@ def proposal_actions(report: dict[str, Any], state: dict[str, Any], *, compact: 
     tail = ("GPU는 위쪽 '새 실험 GPU'를 따름" if compact else
             "넣은 뒤 10초 안에 되돌리기 · 남긴 의견은 Claude가 다음 대화에서 읽음")
     done = f'<span class="o-sub">{_e(_confirm_text(confirmed))}</span>' if confirmed else ""
-    return f'<div class="o-acts">{main}{note}<span class="o-sub o-live">{_e(tail)}</span>{done}</div>'
+    return f'<div class="o-acts">{main}{note}<span class="o-sub o-live">{_e(tail)}</span>{done}</div>' + _skipped(confirmed)
+
+
+def _skipped(entry: dict[str, Any] | None) -> str:
+    """What the last 제안대로 넣기 left out and why (the toast fades; 12-21 three proposals went out unexplained)."""
+
+    reasons = [str(r) for r in (entry or {}).get("skipped") or []]
+    if not reasons:
+        return ""
+    items = "".join(f"<li>{_e(r)}</li>" for r in reasons)
+    return (f'<details class="o-fold o-skip" data-key="skip-{_e(str((entry or {}).get("time")))}" open>'
+            f'<summary><span class="o-err">건너뜀 {len(reasons)}건</span> · 대기열에 들어가지 않은 것과 이유</summary>'
+            f"<ul>{items}</ul></details>")
 
 
 def _confirm_text(entry: dict[str, Any] | None) -> str:
@@ -1476,6 +1488,7 @@ table.o-tab,table.o-diff{width:100%;border-collapse:collapse;background:transpar
 details.o-fold{background:transparent;border:0;padding:0;margin:4px 0}
 details.o-fold>summary{font-weight:500;color:var(--text2);font-size:12.5px;cursor:pointer}
 .o-card details.o-fold+details.o-fold{margin-top:8px}
+details.o-skip{margin-top:8px} details.o-skip ul{margin:4px 0 0 18px;padding:0;font-size:12.5px;color:var(--text2)}
 .o-qi{border:1px solid var(--line);border-radius:10px;padding:11px 12px;margin-bottom:8px}
 .o-qi.run{border-color:color-mix(in srgb,var(--s1) 45%,transparent)}
 .o-qi .h{display:flex;align-items:center;gap:8px;flex-wrap:wrap} .o-qi .h b{font-size:13px}
@@ -1619,6 +1632,9 @@ function undoIt(u){const calls=[];
     const err=rs.find(r=>r&&r.error);return err?'되돌리지 못했습니다: '+err.error:(late?'되돌렸습니다 (이미 시작한 '+late+'건은 그대로)':'되돌렸습니다');});}
 function done(r,text,undo){if(!r||r.error){toast('하지 못했습니다: '+((r&&r.error)||'응답 없음'),null,true);return;}
   toast(text,undo);}
+// what a batch left out, with the first reasons (the report card keeps the full list)
+function skipText(r,unit){const s=(r&&r.skipped)||[];if(!s.length)return '';
+  return ' · 건너뜀 '+s.length+unit+' ('+s.slice(0,2).join(' / ')+(s.length>2?' 외':'')+')';}
 // ---- GPU chips (one setting for every new request, kept on the server)
 function gpuSet(){return [...document.querySelectorAll('#ops-gpus [data-gpu].on')].map(b=>b.dataset.gpu);}
 window.opsGpus=()=>gpuSet().join(',')||'auto';
@@ -1642,7 +1658,7 @@ document.addEventListener('click',ev=>{
     const ids=b.dataset.confirm?[]:Object.entries(s).filter(([k,v])=>v.rep===rep&&v.on).map(([k])=>k.slice(rep.length+1));
     b.disabled=true;post('/api/proposals/queue',{report:rep,ids:ids,memo:memo('report:'+rep),undo:true}).then(r=>{b.disabled=false;
       if(r&&!r.error)clearMemo('report:'+rep);
-      const n=(r&&r.ids||[]).length,skip=(r&&r.skipped||[]).length?' · 건너뜀 '+r.skipped.length+'건':'';
+      const n=(r&&r.ids||[]).length,skip=skipText(r,'건');
       done(r,n?'제안 '+r.done.length+'건을 넣었습니다 · 요청 '+n+'건'+skip:'확인했다고 남겼습니다'+skip,{ids:(r&&r.ids)||[],withdraw:'report:'+rep});});}
   else if(a==='note'){const t=memo(b.dataset.target);if(!t){toast('의견 칸에 글을 먼저 적어 주세요',null,true);return;}
     post('/api/note',{target:b.dataset.target,text:t}).then(r=>{if(r&&!r.error)clearMemo(b.dataset.target);done(r,'의견을 남겼습니다. Claude가 다음 대화에서 읽습니다');});}
@@ -1651,7 +1667,7 @@ document.addEventListener('click',ev=>{
       done(r,WORD[k]+((r&&r.ids&&r.ids.length)?' · 요청 '+r.ids.length+'건':''),{ids:(r&&r.ids)||[],withdraw:t});});}
   else if(a==='cv'){b.disabled=true;post('/api/hpo/cvcheck',{name:b.dataset.name,undo:true}).then(r=>done(r,'교차검증 확인을 넣었습니다 · 요청 '+((r&&r.ids)||[]).length+'건',{ids:(r&&r.ids)||[]}));}
   else if(a==='cv-all'){b.disabled=true;post('/api/hpo/cvcheck_all',{undo:true}).then(r=>done(r,'교차검증 확인 '+((r&&r.studies)||[]).length+'개를 넣었습니다 · 요청 '
-      +((r&&r.ids)||[]).length+'건'+((r&&r.skipped&&r.skipped.length)?' · 건너뜀 '+r.skipped.length+'개':''),{ids:(r&&r.ids)||[]}));}
+      +((r&&r.ids)||[]).length+'건'+skipText(r,'개'),{ids:(r&&r.ids)||[]}));}
   else if(a==='study'){b.disabled=true;post('/api/hpo/submit',{names:[b.dataset.name],undo:true,report:false}).then(r=>done(r,b.dataset.name+' 탐색을 넣었습니다',{ids:(r&&r.ids)||[]}));}
   else if(a==='top'){b.disabled=true;post('/api/hpo/top',{name:b.dataset.name,k:5,seeds:'42,43,44',undo:true}).then(r=>done(r,'상위 5개 확정을 넣었습니다 · 요청 '+((r&&r.ids)||[]).length+'건',{ids:(r&&r.ids)||[]}));}
   else if(a==='front'){post('/api/queue/front',{ids:b.dataset.ids.split(',')}).then(r=>done(r,'다음 차례로 옮겼습니다',{priorities:(r&&r.previous)||{}}));}
