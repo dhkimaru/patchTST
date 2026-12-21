@@ -253,6 +253,24 @@ class StepSchedule:
         return out
 
 
+def plan_columns(bundle: Bundle, template: RecipeTemplate, schedule: StepSchedule,
+                 horizons: tuple[int, ...] | list[int]) -> np.ndarray:
+    """The recipe plan at every row of ``bundle`` for the 3단계 N2 forecast inputs, ``(rows, 1 + H)`` in the units
+    the template was fitted in (the target's standardized units): the recipe mean at the row's own step and
+    position, then at each horizon the recipe mean where the plan puts the run (:meth:`StepSchedule.future`, the
+    ``schedule`` baseline's forecast made at that row). Template and plan come from the train runs; a row only
+    uses its own step and position, never the trace's future."""
+
+    key, pos = np.asarray(bundle.step_key), np.asarray(bundle.step_pos)
+    ahead = np.asarray(list(horizons), dtype=np.int64)
+    out = np.empty((len(key), 1 + len(ahead)), dtype=np.float32)
+    out[:, 0] = template.lookup(key, pos)[:, 0]
+    if len(ahead):
+        keys, at = schedule.future(key, pos, ahead)
+        out[:, 1:] = template.lookup(keys.reshape(-1), at.reshape(-1))[:, 0].reshape(len(key), len(ahead))
+    return out
+
+
 class Schedule(ClassicModel):
     """Recipe template at the step the recipe plan puts at the target time (no future timing from the trace)."""
 

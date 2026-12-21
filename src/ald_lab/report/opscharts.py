@@ -2,7 +2,8 @@
 
 Every chart has one axis, labels only where they help, and a text label on each status color. Colors come from
 the report's tokens: ``--s1`` search, ``--s2`` top-5 confirmation, ``--s3`` cross-validation, ``--s4`` reproduction,
-``--s5`` 설정 전파, ``--s6`` 2단계 P1 (신호 묶음 빼기), ``--good`` / ``--warning`` for states (with words next to them).
+``--s5`` 설정 전파, ``--s6`` 2단계 P1 (신호 묶음 빼기), ``--s7`` 미래값 비교 (P3 · N2), ``--good`` / ``--warning`` for
+states (with words next to them).
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from typing import Any
 
 WEEKDAYS = "월화수목금토일"
 ROLE_CLASS = {"search": "o-search", "confirm": "o-confirm", "cv": "o-cv", "refcheck": "o-ref", "spread": "o-spread",
-              "ablation": "o-abl"}
+              "ablation": "o-abl", "compare": "o-cmp"}
 P1_HEAD = {"pressure": "압력계", "temp": "온도 실측", "heater": "히터·제어", "gas": "가스 유량", "valve": "밸브", "rf": "RF",
            "apc": "APC", "recipe": "레시피 설정", "aux": "보조 계측"}
 
@@ -282,14 +283,20 @@ def best_curve(curve: list[list[float]], record: float | None, confirmed: float 
 # ----------------------------------------------------------------------------- bars and lines
 
 def change_bars(items: list[dict[str, Any]], *, width: int = 344, label_w: int = 96) -> str:
-    """Horizontal bars of a change in % against the record at 0: gains (negative) to the left in blue, no gain gray."""
+    """Horizontal bars of a change in % against the current setting at 0. A gain (negative) goes left in blue:
+    solid when measured on the five folds (``basis`` ``cv``) or estimated (``est``), light on the validation runs
+    only; no gain is gray. A dashed outline reaches ``potential`` (the open decisions taken as the evidence says);
+    a row without a value says so. Hovering a row shows its ``tip``."""
 
     if not items:
         return ""
-    values = [float(i["change"]) for i in items]
+    values = [float(v) for i in items for v in (i.get("change"), i.get("potential")) if v is not None] or [0.0]
     lo = min(-10.0, math.floor(min(values) / 10) * 10 - 2)
     hi = max(4.0, math.ceil(max(values) / 5) * 5 + 2)
-    right, top, pitch, bar = 8, 6, 23, 13
+    # words right of zero (no gain, not measured yet) get room so they are never cut at the edge
+    words = [_change_word(float(i["change"])) for i in items if i.get("change") is not None and float(i["change"]) >= 0]
+    words += ["실측 전"] if any(i.get("change") is None for i in items) else []
+    right, top, pitch, bar = 8 + max((text_width(w, 11) + 5 for w in words), default=0), 6, 23, 13
     k = (width - label_w - right) / (hi - lo)
 
     def x(v: float) -> float:
@@ -303,23 +310,43 @@ def change_bars(items: list[dict[str, Any]], *, width: int = 344, label_w: int =
         out.append(f'<line class="o-grid" x1="{x(v):.1f}" x2="{x(v):.1f}" y1="{top - 4}" y2="{base}"/>')
         out.append(txt(x(v), base + 15, f"{v:.0f}%", "o-m", "middle"))
         v -= step
-    out.append(txt(x(0), base + 15, "0 (기록)", "o-m", "middle"))
+    out.append(txt(x(0), base + 15, "0", "o-m", "middle"))
+    out.append(txt(width - 2, base + 30, "0 = 지금 설정 · 왼쪽일수록 오차가 줄어듦", "o-m", "end"))
     for i, item in enumerate(items):
         y = top + i * pitch
-        value = float(item["change"])
-        out.append(txt(label_w - 9, y + bar - 2, item["label"], "o-t", "end"))
-        x0, xv = x(0), x(value)
-        cls = "o-search" if value < 0 else "o-none"
-        out.append(f'<rect class="{cls}" x="{min(x0, xv):.1f}" y="{y}" width="{max(abs(xv - x0), 2):.1f}" height="{bar}" rx="2"/>')
-        word = f"{value:+.1f}%"
-        if value < 0 and abs(xv - x0) > text_width(word, 11) + 12:
-            out.append(txt(xv + 6, y + bar - 2.5, word, "o-in", "start"))
-        elif value < 0:
-            out.append(txt(xv - 5, y + bar - 2.5, word, "o-b", "end"))
+        row = [txt(label_w - 9, y + bar - 2, fit_text(str(item["label"]), 11, label_w - 12), "o-t", "end")]
+        value, potential = item.get("change"), item.get("potential")
+        x0 = x(0)
+        if value is None:
+            row.append(txt(x0 + 5, y + bar - 2.5, "실측 전", "o-m", "start"))
         else:
-            out.append(txt(xv + 5, y + bar - 2.5, word, "o-m", "start"))
+            value = float(value)
+            xv = x(value)
+            left = xv
+            if potential is not None and float(potential) < min(value, 0.0):
+                xp = x(float(potential))
+                row.append(f'<rect class="o-search-o o-ghost" x="{xp:.1f}" y="{y - 1}" width="{x0 - xp:.1f}" '
+                           f'height="{bar + 2}" rx="2"/>')
+                left = min(left, xp)
+            light = item.get("basis") == "validation"
+            cls = ("o-searchl" if light else "o-search") if value < 0 else "o-none"
+            row.append(f'<rect class="{cls}" x="{min(x0, xv):.1f}" y="{y}" width="{max(abs(xv - x0), 2):.1f}" '
+                       f'height="{bar}" rx="2"/>')
+            word = _change_word(value)
+            if value < 0 and abs(xv - x0) > text_width(word, 11) + 12:
+                row.append(txt(xv + 6, y + bar - 2.5, word, "o-b" if light else "o-in", "start"))
+            elif value < 0:
+                row.append(txt(left - 5, y + bar - 2.5, word, "o-b", "end"))
+            else:
+                row.append(txt(xv + 5, y + bar - 2.5, word, "o-m", "start"))
+        tip = item.get("tip")
+        out.append(f"<g><title>{_e(tip)}</title>{''.join(row)}</g>" if tip else "".join(row))
     out.append(f'<line class="o-zero" x1="{x(0):.1f}" x2="{x(0):.1f}" y1="{top - 4}" y2="{base}"/>')
-    return _svg(width, base + 20, out, "기록 대비 변화")
+    return _svg(width, base + 35, out, "지금 설정 대비 변화")
+
+
+def _change_word(value: float) -> str:
+    return "0%" if abs(value) < 0.05 else f"{value:+.1f}%"
 
 
 def progress_line(points: list[tuple[str, float, str]], estimate: dict[str, Any] | None, *, width: int = 344) -> str:
@@ -443,8 +470,8 @@ def fold_dumbbell(folds: list[dict[str, Any]], unit: str, *, metric: str = "MAE"
 
 
 def daily_stack(days: list[dict[str, Any]], *, width: int = 700, height: int = 170) -> str:
-    """GPU-busy hours per day, stacked by kind (search, confirmation, check, 설정 전파, P1, other), on a 0~24 h
-    axis."""
+    """GPU-busy hours per day, stacked by kind (search, confirmation, check, 설정 전파, P1, 미래값 비교, other), on a
+    0~24 h axis."""
 
     left, right, top, bottom = 30, 8, 10, 26
     plot = height - top - bottom
@@ -462,7 +489,7 @@ def daily_stack(days: list[dict[str, Any]], *, width: int = 700, height: int = 1
         cx = left + slot * (i + 0.5)
         acc = 0.0
         for key, cls in (("search", "o-search"), ("confirm", "o-confirm"), ("cv", "o-cv"), ("spread", "o-spread"),
-                         ("ablation", "o-abl"), ("other", "o-nonefill")):
+                         ("ablation", "o-abl"), ("compare", "o-cmp"), ("other", "o-nonefill")):
             h = float(d.get(key) or 0)
             if h <= 0:
                 continue
@@ -509,3 +536,47 @@ def ablation_grid(rows: list[dict[str, Any]], *, width: int = 1128) -> str:
                        f'height="{ch}" rx="3"/>'
                        + txt(cx, y + ch / 2 + 4, word, "o-b" if state in ("need", "drop") else "o-m", "middle") + "</g>")
     return _svg(width, top + len(rows) * pitch + 2, out, "신호 묶음을 하나씩 뺐을 때 오차 변화")
+
+
+def fcx_grid(rows: list[dict[str, Any]], words: dict[str, str], *, width: int = 1128) -> str:
+    """2단계 P3 · 3단계 N2: per target (row) and way of forecasting (column) the error change against the 1 s runs of
+    the same setting, written in the cell with its verdict. Green: better beyond the noise band (좋아짐); amber: worse
+    (나빠짐); outlined: within it (차이 작음); dashed: waiting or running; "-": not queued. Hovering shows the errors."""
+
+    keys = [k for k in words if k != "1s"]
+    label_w = int(min(230, max(130, max((text_width(f"{r['title']} · {r['setting']}", 12) for r in rows), default=0) + 16)))
+    cw = (width - label_w - 6) / len(keys)
+    ch, pitch, top = 24, 30, 26
+    out = [txt(label_w + j * cw + cw / 2, 15, words[k], "o-m", "middle") for j, k in enumerate(keys)]
+    for i, row in enumerate(rows):
+        y = top + i * pitch
+        out.append(txt(label_w - 10, y + ch / 2 + 4, f"{row['title']} · {row['setting']}", "o-t", "end"))
+        unit = row.get("unit") or "단위 미확인"
+        for j, key in enumerate(keys):
+            c = row["cells"].get(key) or {"state": "none"}
+            x, w, cx = label_w + j * cw + 3, cw - 6, label_w + j * cw + cw / 2
+            state = c["state"]
+            if state == "none":
+                out.append(f"<g><title>{_e(words[key])}: 아직 안 넣음</title>" + txt(cx, y + ch / 2 + 4, "-", "o-m", "middle")
+                           + "</g>")
+                continue
+            verdict = {"better": "좋아짐", "worse": "나빠짐", "same": "차이 작음"}.get(state)
+            if verdict and c.get("change") is not None:
+                word = f"{_change_word(float(c['change']))} · {verdict}"
+            else:
+                word = {"run": "진행 중", "wait": "대기", "calc": "계산 중", "fail": "실패"}.get(state, state)
+            cls = {"better": "o-drop", "worse": "o-worse", "run": "o-cell o-dashed", "wait": "o-cell o-dashed",
+                   "calc": "o-cell o-dashed"}.get(state, "o-cell")
+            tip = f"{row['title']} {words[key]} ({row['setting']})"
+            if c.get("before") is not None and c.get("after") is not None:
+                tip += f" · 오차 1초 {float(c['before']):.4g}, 이 방식 {float(c['after']):.4g} {unit}"
+            if c.get("in_change") is not None and c.get("out_change") is not None:
+                tip += f" · 사이클 안 {_change_word(float(c['in_change']))}, 밖 {_change_word(float(c['out_change']))}"
+            if c.get("basis") == "cv":
+                tip += f" · 교차검증 5묶음 중 {c.get('wins')}묶음에서 나음"
+            elif c.get("band") is not None:
+                tip += f" · 기준 ±{float(c['band']):.1f}% (seed {c.get('seeds')}개)"
+            out.append(f'<g><title>{_e(tip)}</title><rect class="{cls}" x="{x:.1f}" y="{y}" width="{w:.1f}" '
+                       f'height="{ch}" rx="3"/>'
+                       + txt(cx, y + ch / 2 + 4, word, "o-b" if state in ("better", "worse") else "o-m", "middle") + "</g>")
+    return _svg(width, top + len(rows) * pitch + 2, out, "미래값 예측 방식별 오차 변화")

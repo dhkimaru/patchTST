@@ -1514,7 +1514,8 @@ def study_label(spec: StudySpec, task: str) -> str:
 
 def request_label(q: dict[str, Any]) -> tuple[str, str | None]:
     """(kind, study) of a queue request: 극한 탐색, 재현 확인, 상위 5개 확정, 교차검증 확인, 전파 확인 (the study whose
-    setting is tried on another target) or 신호 묶음 빼기 (2단계 P1) of a study, or 실험."""
+    setting is tried on another target) or 신호 묶음 빼기 (2단계 P1) of a study, 0.5초 비교 (2단계 P3) or 미래 step
+    계획 (3단계 N2) of a forecast target and their 1초 기준 (no study), or 실험."""
 
     name = str(q.get("name") or "")
     if q.get("kind") == "hpo":
@@ -1529,6 +1530,9 @@ def request_label(q: dict[str, Any]) -> tuple[str, str | None]:
         return "전파 확인", spread["source"]
     if name.endswith(ABLATION_SUFFIX):
         return "신호 묶음 빼기", name[: -len(ABLATION_SUFFIX)]
+    fcx = fcx_parts(name)
+    if fcx:
+        return {"plan": "미래 step 계획", "1s": "1초 기준"}.get(fcx["variant"], "0.5초 비교"), None
     match = re.match(r"^(.*)_cv\d+_(?:cur|best)$", name)
     if match:
         return "교차검증 확인", match.group(1)
@@ -2343,6 +2347,100 @@ def ablation_text(result: dict[str, Any] | None) -> str:
     return " · ".join(words) + f" (기준: ±{result['need_pct']:.0f}%)"
 
 
+# ----------------------------------------------------------------------------- 2단계 P3 · 3단계 N2: 미래값 예측 비교
+
+FCX_PREFIX = "fcx_"  # runs: fcx_<target>_<cur|best>_<variant>, on a fold fcx_<target>_<cur|best>_cv<k>_<variant>
+# variant: (sample_seconds, region, plan columns, words). "1s" is the reference every other variant is judged against.
+FCX_VARIANTS: dict[str, tuple[float, str, bool, str]] = {
+    "1s": (1.0, "all", False, "1초 묶음 (지금)"),
+    "05": (0.5, "all", False, "0.5초 원본"),
+    "05cyc": (0.5, "cycle", False, "0.5초 사이클 전용"),
+    "plan": (1.0, "all", True, "미래 step 계획값"),
+}
+FCX_REFERENCE = "1s"
+FCX_SEEDS = (42, 43, 44, 45)  # four seeds: one request fills the four GPUs and the seed spread is the yardstick
+FCX_BASE = "g1_forecast_params"  # whose targets are compared
+FCX_TIME = {"1s": 1.0, "05": 1.5, "05cyc": 1.2, "plan": 1.05}  # training time against the 1 s run (estimates only)
+_FCX_NAME = re.compile(r"^fcx_(?P<target>.+?)_(?P<tag>cur|best)(?:_cv(?P<fold>\d+))?_(?P<variant>1s|05cyc|05|plan)$")
+
+
+def fcx_targets() -> list[str]:
+    """The forecast targets in the base experiment's order (empty when it cannot be read)."""
+
+    try:
+        doc = yaml.safe_load(_base_path(FCX_BASE).read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return []
+    return [str(t) for t in doc.get("targets") or []]
+
+
+def fcx_name(target: str, tag: str, variant: str, fold: int | None = None) -> str:
+    return f"{FCX_PREFIX}{target}_{tag}" + (f"_cv{fold}" if fold else "") + f"_{variant}"
+
+
+def fcx_parts(name: Any) -> dict[str, Any] | None:
+    """``target``, ``tag`` (the setting: cur or best), ``fold`` (None on the validation runs) and ``variant`` of a
+    comparison run's name (:func:`fcx_name`), else None."""
+
+    match = _FCX_NAME.match(str(name or ""))
+    if not match:
+        return None
+    fold = match.group("fold")
+    return {"target": match.group("target"), "tag": match.group("tag"), "fold": int(fold) if fold else None,
+            "variant": match.group("variant")}
+
+
+def fcx_docs(spec: StudySpec, paths: LabPaths, *, variants: list[str], use_best: bool,
+             folds: list[int] | None = None, seeds: list[int] | None = None,
+             ledger: pd.DataFrame | None = None) -> list[dict[str, Any]]:
+    """Forecast comparison runs of one target (2단계 P3: 0.5 s raw and 0.5 s cycle-only, 3단계 N2: the recipe plan as
+    input), each against the 1 s reference (variant ``1s``) with the same setting, seeds and data conditions: the
+    study's adopted best (``use_best``) or the record's setting, on the record run's experiment file. One
+    experiment per variant (and fold): sampling interval and region are per experiment. ``spec`` is the target's
+    study, or for a target without one any forecast study seen from it (:func:`spread_spec`, current setting
+    only). The runs stay out of the records (``study``); :mod:`ald_lab.pairs` scores them on the same rows."""
+
+    unknown = [v for v in variants if v not in FCX_VARIANTS]
+    if unknown:
+        raise StudyError(f"알 수 없는 비교 방식: {', '.join(unknown)}")
+    ledger = _collected(paths, ledger)
+    row = record_run(spec, paths, ledger=ledger)
+    if row is None:
+        raise StudyError(f"{spec.target}: 누적 기록에 지금 설정이 없습니다")
+    base, _ = study_base_doc(spec, paths, ledger=ledger)
+    if str(base.get("task")) != "forecast":
+        raise StudyError(f"{spec.target}: 미래값 예측 실험이 아닙니다")
+    if use_best:
+        params, context = _best_confirmed(spec, paths, float((base.get("window") or {}).get("context_seconds", 192)))
+        train, tag = dict(spec.train), "best"
+    else:
+        params, context, train, tag = dict(row["params"] or {}), float(row["context_seconds"]), {}, "cur"
+    docs = []
+    for fold in folds or [None]:
+        for variant in variants:
+            sample, region, plan, words = FCX_VARIANTS[variant]
+            doc = copy.deepcopy(base)
+            doc["name"] = fcx_name(spec.target, tag, variant, fold)
+            doc["targets"] = [spec.target]
+            doc["seeds"] = [int(s) for s in seeds or FCX_SEEDS]
+            data = doc.setdefault("data", {})
+            data.update(sample_seconds=sample, region=region)
+            data.pop("bin_align", None)
+            if fold:
+                data["split"] = CV_SPLITS.format(fold)
+            _narrow_inputs(doc, _record_inputs(base, row))
+            doc.setdefault("window", {})["context_seconds"] = float(context)
+            doc["train"] = {**(doc.get("train") or {}), **train}
+            doc["study"] = f"hpo_fcx:{spec.target}"
+            doc["description"] = (f"{spec.target} 미래값 비교: {words} · {'채택한 설정' if use_best else '지금 설정'}"
+                                  + (f" · 교차검증 {fold}" if fold else ""))
+            doc["models"] = [{"name": spec.model, "label": f"{spec.model}_{tag}",
+                              "params": {**params, **({"plan": True} if plan else {})}}]
+            doc["fcx"] = {"variant": variant, "setting": tag, "fold": fold}
+            docs.append(doc)
+    return docs
+
+
 # ----------------------------------------------------------------------------- CLI
 
 def _csv(value: str | None) -> list[str] | None:
@@ -2385,7 +2483,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ref.add_argument("--write-configs", action="store_true",
                        help="대상마다 지금 설정을 다시 재는 실험 YAML을 configs/experiments/에 쓴다")
     p_ref.add_argument("--seeds", default="42,43,44")
-    for p in (p_run, p_report, p_top, p_ref, p_req):
+    p_pairs = sub.add_parser("pairs", help="0.5초 조합 실측: 저장된 검증 예측으로 사이클 안 · 밖 모델 조합 오차 (학습 없음)")
+    p_pairs.add_argument("--force", action="store_true", help="바뀌지 않은 단위도 모두 다시 계산")
+    for p in (p_run, p_report, p_top, p_ref, p_req, p_pairs):
         p.add_argument("--work-root")
         p.add_argument("--data-root")
     args = parser.parse_args(argv)
@@ -2395,6 +2495,16 @@ def main(argv: list[str] | None = None) -> int:
 
         exp_dir = run_study(args.study, paths, devices=parse_devices(args.gpus), trials=args.trials, smoke=args.smoke)
         print(f"\n결과: {exp_dir}/hpo_summary.txt")
+        return 0
+    if args.command == "pairs":
+        from .pairs import TEXT_NAME, refresh, text
+
+        doc = refresh(paths, force=args.force)
+        if doc is None:
+            print("다른 프로세스가 계산 중입니다 (work/hpo/pairs.lock). 끝난 뒤 다시 실행하세요.")
+            return 1
+        print(text(doc))
+        print(f"저장: {paths.work_root / 'hpo' / 'pairs.json'} · {paths.work_root / 'reports' / TEXT_NAME}")
         return 0
     if args.command == "requeue-reference":
         spec = load_study(args.study)

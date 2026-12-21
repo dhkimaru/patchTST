@@ -90,4 +90,7 @@ PatchTST를 먼저 충분히 탐색해 모든 대상에 쓰고, 기준선을 확
 - 2 · 3단계는 터미널에서 `ald-queue stage2 --task forecast`처럼 대기열에 넣는다 ([`TRAINING.md`](TRAINING.md) 8장).
 - 실험 운영 화면(`report/ops.py`, 그림은 `report/opscharts.py`)은 탐색 현황(`hpo.studies_status`), 대기열, 결정 기록
   (`work/lab/decisions.jsonl`), 실험 종료 보고(`configs/plan/reports/*.yaml`)를 `board.py`로 읽어 그린다.
+  0.5초 조합 오차, 교차검증 묶음별 run 오차, 미래값 예측 방식 비교(2단계 P3 · 3단계 N2, `fcx_*` run)는 `pairs.py`가
+  저장된 검증 예측으로 계산해 `work/hpo/pairs.json`에 두고(학습 없음),
+  실험실 서버가 켜질 때와 실험이 끝날 때마다 뒤에서 갱신한다(`server.Lab.refresh_pairs`, 두 서버가 겹치면 잠금 파일로 한쪽만).
   넣기는 한 번 클릭과 10초 되돌리기(`launch.undo`, 요청의 `not_before`), 결정은 `POST /api/decide`.

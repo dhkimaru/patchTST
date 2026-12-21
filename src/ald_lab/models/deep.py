@@ -15,6 +15,12 @@ targets' standardized units. A model is a *backbone* plus the shared
 - RevIN de-normalizes the output with the target channel's window statistics
   when the target is an input; otherwise the per-channel window mean/std are
   projected and appended to the head input so absolute levels are kept.
+- ``plan: true`` (forecasts, 3단계 N2): the last ``1 + H`` input columns are the
+  recipe plan made at each row (the target's recipe mean now and at each horizon,
+  at the step the plan puts there; :func:`ald_lab.models.classic.plan_columns`).
+  They skip RevIN and the backbone: the plan at the window's last row, in the
+  target's window units, goes straight into the flatten head, so the model can
+  follow a planned step change it has not seen yet in the trace.
 """
 
 from __future__ import annotations
@@ -123,7 +129,7 @@ BACKBONES: dict[str, type[nn.Module]] = {
     "itransformer": ITransformerBackbone,
     "gru": GRUBackbone,
 }
-WRAPPER_KEYS = ("revin", "revin_center", "head", "head_dropout")
+WRAPPER_KEYS = ("revin", "revin_center", "head", "head_dropout", "plan")
 # Keys given in seconds in configs, converted to samples with the sampling interval.
 SECONDS_KEYS = {"patch_seconds": "patch_len", "stride_seconds": "stride", "kernel_seconds": "kernel"}
 
@@ -131,15 +137,18 @@ SECONDS_KEYS = {"patch_seconds": "patch_len", "stride_seconds": "stride", "kerne
 class SeriesModel(nn.Module):
     def __init__(self, backbone: nn.Module, *, n_channels: int, n_horizons: int, n_targets: int,
                  target_channels: list[int] | None, revin: bool = True, revin_center: str = "mean",
-                 head: str = "auto", head_dropout: float = 0.0, stats_dim: int = 64) -> None:
+                 head: str = "auto", head_dropout: float = 0.0, stats_dim: int = 64, n_plan: int = 0) -> None:
         super().__init__()
         self.backbone = backbone
         self.n_horizons, self.n_targets = n_horizons, n_targets
+        self.n_plan = int(n_plan)  # trailing plan columns (``n_channels`` counts the others)
         per_channel = bool(backbone.per_channel)
         if head == "auto":
-            head = "channel" if per_channel and target_channels is not None else "flatten"
+            head = "channel" if per_channel and target_channels is not None and not self.n_plan else "flatten"
         if head == "channel" and (not per_channel or target_channels is None):
             raise ValueError("head 'channel' needs a per-channel backbone and the targets among the inputs")
+        if head == "channel" and self.n_plan:
+            raise ValueError("plan inputs go into the flatten head: use head 'flatten' or 'auto'")
         if head not in ("channel", "flatten"):
             raise ValueError(f"head must be auto, channel or flatten: {head}")
         self.head_kind = head
@@ -156,10 +165,14 @@ class SeriesModel(nn.Module):
             if self.inject:
                 self.stats = nn.Sequential(nn.Linear(2 * n_channels, stats_dim), nn.GELU())
                 width += stats_dim
-            self.head = nn.Linear(width, n_horizons * n_targets)
+            self.head = nn.Linear(width + self.n_plan, n_horizons * n_targets)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b = x.shape[0]
+        plan = None
+        if self.n_plan:  # the plan made at the window's last row; the backbone sees the signals only
+            plan = x[:, -1, -self.n_plan:]
+            x = x[..., : -self.n_plan]
         if self.revin is not None:
             x, mean, std = self.revin(x)
         rep = self.backbone(x)
@@ -169,6 +182,11 @@ class SeriesModel(nn.Module):
             flat = rep.reshape(b, -1)
             if self.inject:
                 flat = torch.cat([flat, self.stats(torch.cat([mean, std], dim=-1).reshape(b, -1))], dim=-1)
+            if plan is not None:
+                if self.denorm:  # in the target's window units, the scale the head's output has before de-normalizing
+                    first = self.target_index[:1]
+                    plan = (plan - mean[:, 0, first]) / std[:, 0, first]
+                flat = torch.cat([flat, plan], dim=-1)
             out = self.head(self.drop(flat)).view(b, self.n_horizons, self.n_targets)
         if self.denorm:
             out = out * std[:, :, self.target_index] + mean[:, :, self.target_index]
@@ -187,15 +205,27 @@ def resolve_params(params: dict[str, Any], sample_seconds: float) -> dict[str, A
     return out
 
 
+def plan_width(params: dict[str, Any], n_horizons: int) -> int:
+    """Plan columns a model with these params reads (``plan: true``: the recipe plan now and at each horizon)."""
+
+    return 1 + int(n_horizons) if params.get("plan") else 0
+
+
 def build_deep_model(name: str, params: dict[str, Any], *, n_channels: int, context: int,
                      n_horizons: int, n_targets: int, target_channels: list[int] | None) -> SeriesModel:
+    """``n_channels`` counts every input column, the plan columns (:func:`plan_width`) included."""
+
     if name not in BACKBONES:
         raise ValueError(f"unknown deep model {name!r}; choose from {sorted(BACKBONES)}")
+    n_plan = plan_width(params, n_horizons)
+    if n_plan >= n_channels:
+        raise ValueError(f"plan inputs need signal columns besides the {n_plan} plan columns")
     backbone_params = {k: v for k, v in params.items() if k not in WRAPPER_KEYS}
-    backbone = BACKBONES[name](n_channels=n_channels, context=context, **backbone_params)
+    backbone = BACKBONES[name](n_channels=n_channels - n_plan, context=context, **backbone_params)
     return SeriesModel(
         backbone,
-        n_channels=n_channels,
+        n_channels=n_channels - n_plan,
+        n_plan=n_plan,
         n_horizons=n_horizons,
         n_targets=n_targets,
         target_channels=target_channels,

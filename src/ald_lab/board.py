@@ -36,7 +36,7 @@ PROGRESS_FILE = PROJECT_ROOT / "configs" / "plan" / "progress.yaml"
 DECISIONS = {"adopt": "채택", "hold": "보류", "recheck": "다시 확인", "report": "보고 확인", "note": "의견",
              "withdraw": "되돌림"}
 STUDY_DECISIONS = ("adopt", "hold", "recheck")
-ACTIONS = ("cv_check", "studies", "experiments", "top", "spread", "ablation")
+ACTIONS = ("cv_check", "studies", "experiments", "top", "spread", "ablation", "pairs", "fcx")
 CV_REQUESTS = 10  # one study's check: 5 folds × (current, best); a 설정 전파 target the same
 P1_JOBS = 20  # one study's P1: about 10 input sets × 2 seeds (the exact count is known when it is queued)
 GPU_TEXT = re.compile(r"^(cpu|auto|\d+(,\d+)*)$")
@@ -49,7 +49,9 @@ KIND_GROUPS = (("cycle", "가상 센서 · 0.5초 사이클 전용", "사이클 
                ("full1", "가상 센서 · 1초", "검증 MAE"),
                ("forecast", "미래값 예측", "검증 MAE"))
 ROLES = {"극한 탐색": "search", "상위 5개 확정": "confirm", "교차검증 확인": "cv", "재현 확인": "refcheck",
-         "전파 확인": "spread", "신호 묶음 빼기": "ablation"}
+         "전파 확인": "spread", "신호 묶음 빼기": "ablation", "0.5초 비교": "compare", "미래 step 계획": "compare",
+         "1초 기준": "compare"}
+FCX_SHOWN = ("05", "05cyc", "plan")  # the variants of a forecast comparison, each against its 1 s reference
 
 
 # ----------------------------------------------------------------------------- files under work/lab/
@@ -470,34 +472,57 @@ def schedule(views: list[dict[str, Any]], requests: list[dict[str, Any]], plan: 
              now: datetime) -> list[dict[str, Any]]:
     """One line per study that was ever queued: its spans (search, top-5 confirmation, cross-validation,
     reproduction) with start, end and state; spans still waiting take their expected times from the queue plan.
-    Lines are in the order the searches started."""
+    The forecast comparison runs (P3 · N2, no study of their own) share one line. Lines are in the order the
+    searches started."""
 
     planned = {i["id"]: i for i in plan}
     by_study = study_requests(requests)
     lines = []
     for view in views:
-        items = by_study.get(view.get("name"), [])
-        spans = []
-        for q in items:
-            status = q.get("status")
-            start, end = _t(q.get("started")), _t(q.get("finished"))
-            if status == "running":
-                item = planned.get(q["id"]) or {}
-                spans.append({"role": q["role"], "start": start or now, "end": _t(item.get("end_at")), "state": "running",
-                              "id": q["id"]})
-            elif status == "queued":
-                item = planned.get(q["id"]) or {}
-                if _t(item.get("start_at")):
-                    spans.append({"role": q["role"], "start": _t(item.get("start_at")), "end": _t(item.get("end_at")),
-                                  "state": "queued", "id": q["id"]})
-            elif start:
-                spans.append({"role": q["role"], "start": start, "end": end or start, "state": status, "id": q["id"]})
+        spans = _spans(by_study.get(view.get("name"), []), planned, now)
         if not spans:
             continue
         lines.append({"name": view["name"], "title": view["title"], "outcome": view["outcome"], "spans": spans,
                       "first": min(s["start"] for s in spans), "kind": view.get("kind")})
+    compare = _spans([q for q in requests if not q.get("undone") and fcx_parts_of(q)], planned, now, "compare")
+    if compare:
+        states = [s["state"] for s in compare]
+        done = sum(1 for s in states if s == "done")
+        text = (f"진행 중 · {done} / {len(states)} 끝남" if "running" in states else
+                f"대기 · {done} / {len(states)} 끝남" if "queued" in states else f"{done} / {len(states)} 끝남")
+        cls = "run" if "running" in states else ("wait" if "queued" in states else "none")
+        lines.append({"name": "", "title": "미래값 비교 (P3 · N2)", "spans": compare, "kind": "forecast",
+                      "outcome": {"cls": cls, "text": text, "change": None}, "note": text,
+                      "first": min(s["start"] for s in compare)})
     lines.sort(key=lambda x: x["first"])
     return lines
+
+
+def fcx_parts_of(q: dict[str, Any]) -> dict[str, Any] | None:
+    from .hpo import fcx_parts
+
+    return fcx_parts(q.get("name"))
+
+
+def _spans(items: list[dict[str, Any]], planned: dict[str, dict[str, Any]], now: datetime,
+           role: str | None = None) -> list[dict[str, Any]]:
+    """The requests' spans: running and waiting ones until their expected end, the others as they ran."""
+
+    spans = []
+    for q in items:
+        status = q.get("status")
+        start, end = _t(q.get("started")), _t(q.get("finished"))
+        item = planned.get(q["id"]) or {}
+        kind = q.get("role") or role
+        if status == "running":
+            spans.append({"role": kind, "start": start or now, "end": _t(item.get("end_at")), "state": "running",
+                          "id": q["id"]})
+        elif status == "queued" and _t(item.get("start_at")):
+            spans.append({"role": kind, "start": _t(item.get("start_at")), "end": _t(item.get("end_at")),
+                          "state": "queued", "id": q["id"]})
+        elif status not in ("running", "queued") and start:
+            spans.append({"role": kind, "start": start, "end": end or start, "state": status, "id": q["id"]})
+    return spans
 
 
 def queue_end(plan: list[dict[str, Any]]) -> datetime | None:
@@ -540,30 +565,152 @@ def _value(view: dict[str, Any], adopted_only: bool = False) -> tuple[float | No
     return (float(record) if record else None), (float(top) if gain else (float(record) if record else None))
 
 
-def pair_changes(views: list[dict[str, Any]], ledger: pd.DataFrame | None) -> list[dict[str, Any]]:
-    """The 0.5 s pair per signal (the cycle model inside the cycles, the full-process model outside): how its
-    error changes with the confirmed gains against the records, plus the 1 s models on their own."""
+def side_tags(view: dict[str, Any]) -> tuple[str, str]:
+    """(setting in use, setting once the open decisions go as the evidence says) of one model: ``best`` when its
+    setting is adopted; the second is also ``best`` while it is not held and its cross-validation recommends
+    adoption or, before all five folds are in, its top-5 confirmation beat the record."""
+
+    from .hpo import confirmed_gain
+
+    kind = (view.get("decision") or {}).get("kind")
+    if kind == "adopt":
+        return "best", "best"
+    if kind == "hold":
+        return "cur", "cur"
+    summary = cv_summary(view)
+    if summary and summary["done"] >= 5:
+        return "cur", "best" if summary["adopt"] else "cur"
+    return "cur", "best" if confirmed_gain(view) else "cur"
+
+
+def _tag_words(tag: str) -> str:
+    return "채택한 설정" if tag == "best" else "지금 설정"
+
+
+def _pair_estimate(cycle: dict[str, Any], full: dict[str, Any], ledger: pd.DataFrame | None, *,
+                   adopted_only: bool) -> float | None:
+    """Before the first measurement: the pair's change estimated from the confirmed values and the in-cycle row
+    share of the full-process record (the record's MAE is the row-weighted mix of the two regions)."""
+
+    share = cycle_share(ledger, full.get("experiment") or str(full.get("base")), cycle["target"])
+    (rc, nc), (rf, nf) = _value(cycle, adopted_only), _value(full, adopted_only)
+    if share is None or None in (rc, nc, rf, nf):
+        return None
+    before = share * rc + (1 - share) * rf
+    after = share * nc + (1 - share) * nf
+    return (after / before - 1) * 100 if before else 0.0
+
+
+def _one_second(v: dict[str, Any]) -> dict[str, Any] | None:
+    """A 1 s model on its own (a study or a 설정 전파 target): the adopted cross-validation mean (the validation
+    confirmation while the check is not complete), and what an open decision would add."""
+
+    label = f"{short_target(v['target'])} (1초)"
+    summary = cv_summary(v)
+    used, later = side_tags(v)
+    cv_mean = summary["mean"] if summary and summary["done"] >= 5 else None
+    if v.get("spread") and cv_mean is None:
+        return None  # a 설정 전파 target shows once its five folds are in
+    confirmed = _pct((v.get("top") or {}).get("mean"), (v.get("record") or {}).get("mean"))
+    if used == "best":
+        change, basis = (cv_mean, "cv") if cv_mean is not None else (confirmed, "validation")
+    else:
+        change, basis = 0.0, "cv" if cv_mean is not None else "validation"
+    if change is None:
+        return None
+    potential = (cv_mean if cv_mean is not None else confirmed) if later == "best" and used != "best" else None
+    source = f" · {v.get('source_title')} 설정 전파" if v.get("spread") else ""
+    tip = (f"{label}{source} · {'채택한 설정' if used == 'best' else '지금 설정'} · "
+           + ("교차검증 5묶음 평균" if basis == "cv" else "검증 run"))
+    if potential is not None:
+        tip += f" · 결정 전 개선까지 {potential:+.1f}%"
+    return {"label": label, "change": change, "basis": basis, "potential": potential, "tip": tip}
+
+
+def pair_changes(views: list[dict[str, Any]], ledger: pd.DataFrame | None,
+                 measured: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The 0.5 s pair per signal (the cycle model inside the cycles, the full-process model outside) with the
+    settings in use against both current settings, measured from the saved predictions (``measured`` =
+    :func:`ald_lab.pairs.read_pairs`): ``basis`` ``cv`` (mean of the five folds' changes) or ``validation``,
+    ``potential`` once the open decisions go as the evidence says (:func:`side_tags`). Without a measurement
+    file yet the estimate from the confirmed values (``basis`` ``est``). Then the 1 s models (studies and 설정
+    전파 targets, :func:`_one_second`). Each item has a ``tip`` for the chart's hover text."""
+
+    from . import pairs as pm
 
     live = [v for v in views if v.get("kind") and not v.get("replaced_by")]
-    cycle = {v["target"]: v for v in live if v["kind"] == "cycle"}
-    full = {v["target"]: v for v in live if v["kind"] == "full05"}
+    cycle = {v["target"]: v for v in live if v["kind"] == "cycle" and not v.get("spread")}
+    full = {v["target"]: v for v in live if v["kind"] == "full05" and not v.get("spread")}
     out = []
     for target in sorted(set(cycle) & set(full)):
-        share = cycle_share(ledger, full[target].get("experiment") or str(full[target].get("base")), target)
-        (rc, nc), (rf, nf) = _value(cycle[target]), _value(full[target])
-        if share is None or None in (rc, nc, rf, nf):
+        c, f = cycle[target], full[target]
+        label = short_target(target)
+        if measured is None:
+            change = _pair_estimate(c, f, ledger, adopted_only=True)
+            later = _pair_estimate(c, f, ledger, adopted_only=False)
+            if change is not None:
+                out.append({"label": label, "change": change, "basis": "est",
+                            "potential": later if later is not None and later < change - 0.05 else None,
+                            "tip": f"{label} · 확정값으로 계산한 추정 (검증 run)"})
             continue
-        before = share * rc + (1 - share) * rf
-        after = share * nc + (1 - share) * nf
-        out.append({"label": short_target(target), "change": (after / before - 1) * 100 if before else 0.0})
-    for v in live:
-        if v["kind"] == "full1":
-            record, _ = _value(v)
-            top = (v.get("top") or {}).get("mean")
-            change = _pct(top, record) if top is not None else None
-            if record and change is not None:
-                out.append({"label": f"{short_target(v['target'])} (1초)", "change": change})
-    out.sort(key=lambda x: x["change"])
+        entry = (measured.get("pairs") or {}).get(f"{c['name']}+{f['name']}")
+        (uc, pc), (uf, pf) = side_tags(c), side_tags(f)
+        now = pm.pair_change(entry, uc, uf)
+        if now is None:
+            out.append({"label": label, "change": None, "basis": "none", "potential": None,
+                        "tip": f"{label} · 저장된 예측이 없어 실측 전"})
+            continue
+        later = pm.pair_change(entry, pc, pf) if (pc, pf) != (uc, uf) else None
+        unit = c.get("unit") or f.get("unit") or "단위 미확인"
+        tip = (f"{label} · {'교차검증 5묶음 평균' if now['basis'] == 'cv' else '검증 run (교차검증 전)'} · "
+               f"사이클 전용 {_tag_words(uc)} · 공정 전체 {_tag_words(uf)} · 오차 지금 설정 {now['before']:.4g}, "
+               f"이 조합 {now['after']:.4g} {unit} · 사이클 안 비율 {now['in_share'] * 100:.0f}%")
+        if later:
+            tip += f" · 결정 전 개선까지 {later['change']:+.1f}%"
+        out.append({"label": label, "change": now["change"], "basis": now["basis"],
+                    "potential": later["change"] if later else None, "tip": tip})
+    out += [item for item in (_one_second(v) for v in live if v["kind"] == "full1") if item]
+    out.sort(key=lambda x: (x["change"] is None, min(x["change"] or 0.0, x["potential"] or 0.0), x["label"]))
+    return out
+
+
+def pair_effect(view: dict[str, Any], views: list[dict[str, Any]],
+                measured: dict[str, Any] | None) -> dict[str, Any] | None:
+    """For a 0.5 s cycle or full-process study: the measured change of the pair when its setting is adopted, the
+    other model kept as it is in use (:func:`ald_lab.pairs.pair_change`, ``other_tag`` says which)."""
+
+    from . import pairs as pm
+
+    kind = view.get("kind")
+    if kind not in ("cycle", "full05") or view.get("spread") or not measured:
+        return None
+    want = "full05" if kind == "cycle" else "cycle"
+    other = next((v for v in views if v.get("kind") == want and v.get("target") == view.get("target")
+                  and not v.get("replaced_by") and not v.get("spread")), None)
+    if other is None:
+        return None
+    c, f = (view, other) if kind == "cycle" else (other, view)
+    entry = (measured.get("pairs") or {}).get(f"{c['name']}+{f['name']}")
+    tag = side_tags(other)[0]
+    to, base = (("best", tag), ("cur", tag)) if kind == "cycle" else ((tag, "best"), (tag, "cur"))
+    change = pm.pair_change(entry, *to, base=base)
+    return {**change, "other": other.get("title") or other["name"], "other_tag": tag} if change else None
+
+
+def fold_run_notes(view: dict[str, Any], *, min_weight: float = 0.5, min_shift: float = 5.0) -> list[dict[str, Any]]:
+    """Folds whose result one validation run carries (:func:`ald_lab.pairs.largest_gap` on the per-run errors the
+    lab server measured): the run takes at least ``min_weight`` of the fold's difference and leaving it out flips
+    the sign or moves the change by ``min_shift`` points."""
+
+    from . import pairs as pm
+
+    out = []
+    for unit, table in sorted(((view.get("runs") or {}).get("folds") or {}).items()):
+        gap = pm.largest_gap(table)
+        if not gap or gap["change"] is None or gap["without"] is None or gap["weight"] < min_weight:
+            continue
+        if (gap["change"] < 0) != (gap["without"] < 0) or abs(gap["without"] - gap["change"]) >= min_shift:
+            out.append({**gap, "fold": unit, "label": pm.run_number(gap["run"])})
     return out
 
 
@@ -652,14 +799,14 @@ def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]],
 
 
 def daily_hours(requests: list[dict[str, Any]], now: datetime, days: int = 14) -> list[dict[str, Any]]:
-    """GPU-busy hours per day by kind of request (search, confirmation, check, 설정 전파, P1, other) over the last
-    ``days``."""
+    """GPU-busy hours per day by kind of request (search, confirmation, check, 설정 전파, P1, 미래값 비교, other) over
+    the last ``days``."""
 
     from .hpo import request_label
 
     start = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
     out = [{"day": start + timedelta(days=i), "search": 0.0, "confirm": 0.0, "cv": 0.0, "spread": 0.0, "ablation": 0.0,
-            "other": 0.0} for i in range(days)]
+            "compare": 0.0, "other": 0.0} for i in range(days)]
     for q in requests:
         begin = _t(q.get("started"))
         end = _t(q.get("finished")) or (now if q.get("status") == "running" else None)
@@ -674,10 +821,85 @@ def daily_hours(requests: list[dict[str, Any]], now: datetime, days: int = 14) -
     return out
 
 
+# ----------------------------------------------------------------------------- 미래값 예측 비교 (P3 · N2)
+
+def forecast_study(target: str, views: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """The target's forecast study in use (a re-search replaces the study it repeats), None without one."""
+
+    found = [v for v in views.values() if v.get("kind") == "forecast" and v.get("target") == target
+             and not v.get("replaced_by") and not v.get("spread")]
+    return max(found, key=lambda v: str(v["name"])) if found else None
+
+
+def fcx_setting(target: str, ctx: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The setting a forecast comparison of ``target`` uses and the study it comes from: ``best`` when the study was
+    adopted, ``cur`` when it was held, found no confirmed gain or does not exist (study None); no setting (None)
+    while the study runs or its confirmed gain waits for a decision."""
+
+    from .hpo import confirmed_gain
+
+    view = forecast_study(target, ctx["views"])
+    if view is None:
+        return "cur", None
+    decided = ctx["decided"].get(view["name"])
+    if decided == "adopt":
+        return "best", view["name"]
+    if decided == "hold":
+        return "cur", view["name"]
+    if view.get("state") in ("running", "queued") or confirmed_gain(view):
+        return None, view["name"]
+    return "cur", view["name"]
+
+
+def fcx_rows(measured: dict[str, Any] | None, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """2단계 P3 · 3단계 N2 per target and setting: each variant (:data:`FCX_SHOWN`) against its 1 s reference, as
+    measured on the saved predictions (:func:`ald_lab.pairs.fcx_change`), else the state of its requests."""
+
+    from .hpo import FCX_REFERENCE, fcx_parts, fcx_targets
+    from .pairs import fcx_change
+    from .training.selection import unit_of
+
+    found = (measured or {}).get("fcx") or {}
+    states: dict[tuple[str, str], dict[str, list[str]]] = {}
+    for q in requests:
+        parts = fcx_parts(q.get("name"))
+        if parts and not q.get("undone"):
+            states.setdefault((parts["target"], parts["tag"]), {}).setdefault(parts["variant"], []).append(
+                str(q.get("status")))
+    order = fcx_targets()
+    keys = {(str(e["target"]), str(e["tag"])) for e in found.values()} | set(states)
+    rows = []
+    for target, tag in sorted(keys, key=lambda k: (order.index(k[0]) if k[0] in order else len(order), k)):
+        entry, mine = found.get(f"{target}|{tag}"), states.get((target, tag), {})
+        cells = {}
+        for variant in FCX_SHOWN:
+            change = fcx_change(entry, variant) if entry else None
+            status = mine.get(variant, []) + (mine.get(FCX_REFERENCE, []) if variant in mine else [])
+            if change:
+                parts = {r: (fcx_change(entry, variant, r) or {}).get("change") for r in ("in", "out")}
+                cells[variant] = {**change, "state": change["verdict"] or "same", "in_change": parts["in"],
+                                  "out_change": parts["out"]}
+            elif "running" in status:
+                cells[variant] = {"state": "run"}
+            elif "queued" in status:
+                cells[variant] = {"state": "wait"}
+            elif "failed" in status or "cancelled" in status:
+                cells[variant] = {"state": "fail"}
+            elif status:
+                cells[variant] = {"state": "calc"}  # done: the lab server scores it after the queue moves on
+            else:
+                cells[variant] = {"state": "none"}
+        rows.append({"target": target, "tag": tag, "title": short_target(target), "unit": unit_of(target) or "",
+                     "setting": "채택한 설정" if tag == "best" else "지금 설정", "cells": cells})
+    return rows
+
+
 # ----------------------------------------------------------------------------- proposals
 
-def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]], log: list[dict[str, Any]]) -> dict[str, Any]:
-    """What a proposal needs to know whether it can be queued now and how long it would take."""
+def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]], log: list[dict[str, Any]], *,
+                     measured: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What a proposal needs to know whether it can be queued now and how long it would take (``measured``: the
+    0.5 s pair measurements, for the proposal the lab server fulfils on its own)."""
 
     from .hpo import _workers, cv_candidates, request_label
     from .launch import estimate_factor
@@ -700,7 +922,7 @@ def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]]
             "cv_active": cv_active, "cv_candidates": cv_candidates([v for v in views if "target" in v]),
             "adopted": any(e["kind"] == "adopt" for e in log), "pace": float(np.median(paces)) if paces else None,
             "factor": estimate_factor(requests), "workers": _workers("auto"),
-            "decided": {k: e["kind"] for k, e in current_decisions(log).items()}}
+            "decided": {k: e["kind"] for k, e in current_decisions(log).items()}, "pairs": measured}
 
 
 def _fit(ctx: dict[str, Any], name: str) -> float | None:
@@ -827,6 +1049,14 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             else:
                 waiting.append(name)
         return _gated_state(free, minutes, len(free), busy, done, waiting, 0, ctx, out, "결정")
+    if kind == "fcx":  # 2단계 P3 · 3단계 N2: per target with the setting in use, each variant and its 1 s reference
+        return _fcx_state(action, ctx, out)
+    if kind == "pairs":  # 0.5초 조합 실측: the lab server measures it on its own after experiments end
+        measured = ctx.get("pairs")
+        if not measured or not measured.get("pairs"):
+            return {**out, "status": "서버가 자동 계산 · 아직 결과 없음"}
+        when = _t(measured.get("updated"))
+        return {**out, "status": f"자동 계산됨{f' · {when:%m-%d %H:%M}' if when else ''} · 진행 현황 그림", "cls": "good"}
     if kind == "experiments":
         names = [str(n) for n in _as_list(action.get("names"))]
         busy = [n for n in names if n in ctx["active"]]
@@ -834,6 +1064,48 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             return {**out, "status": "실행 중" if "running" in {ctx["active"][n] for n in busy} else "대기 중", "cls": "run"}
         return {**out, "ok": True, "names": names, "requests": len(names), "minutes": float(hours) * 60 if hours else None}
     return {**out, "status": str(p.get("status") or "참고")}
+
+
+def _fcx_state(action: dict[str, Any], ctx: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
+    """A forecast comparison proposal (``variants``, optional ``targets`` and ``folds``): per target the runs still to
+    queue (``items``), a target waiting while its study runs or its confirmed gain is undecided. A target without a
+    study takes its own record setting, seen from a forecast study of another target (``source``)."""
+
+    from .hpo import FCX_REFERENCE, FCX_SEEDS, FCX_TIME, fcx_name, fcx_targets
+
+    variants = [str(v) for v in _as_list(action.get("variants"))]
+    folds: list[int | None] = [int(f) for f in _as_list(action.get("folds"))] or [None]
+    fits = [f for f in (_fit(ctx, n) for n, v in ctx["views"].items() if v.get("kind") == "forecast") if f is not None]
+    typical = float(np.median(fits)) if fits else None
+    rounds = -(-len(FCX_SEEDS) // max(1, int(ctx.get("workers") or 1)))
+    items, free, minutes, waiting = [], [], [], []
+    busy = done = 0
+    for target in [str(t) for t in _as_list(action.get("targets"))] or fcx_targets():
+        tag, study = fcx_setting(target, ctx)
+        if tag is None:
+            waiting.append(str(study))
+            continue
+        source = None if study else next((n for n, v in sorted(ctx["views"].items()) if v.get("kind") == "forecast"
+                                          and v.get("target") != target and not v.get("replaced_by")), None)
+        if not study and not source:
+            continue
+        names = [fcx_name(target, tag, v, f) for f in folds for v in (FCX_REFERENCE, *variants)]
+        todo = [n for n in names if n not in ctx["active"] and n not in ctx["finished"]]
+        if not todo:
+            busy += any(n in ctx["active"] for n in names)
+            done += not any(n in ctx["active"] for n in names)
+            continue
+        fit = _fit(ctx, study) if study else None
+        fit = typical if fit is None else fit
+        for n in todo:
+            free.append(n)
+            minutes.append(None if fit is None else
+                           fit * FCX_TIME.get(n.rsplit("_", 1)[-1], 1.0) * rounds * ctx.get("factor", 1.0))
+        items.append({"target": target, "tag": tag, "study": study, "source": source, "names": todo})
+    # the 1 s reference runs are the same for every variant: two proposals checked together queue them once
+    shared = {n: m for n, m in zip(free, minutes) if n.endswith(f"_{FCX_REFERENCE}")}
+    return {**_gated_state(free, minutes, len(free), busy, done, waiting, 0, ctx, out, "결정"), "items": items,
+            "shared": shared}
 
 
 def hours_text(minutes: float | None) -> str:

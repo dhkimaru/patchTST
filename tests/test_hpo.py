@@ -831,6 +831,80 @@ def test_spread_and_p1_run_and_read_back(lab, tmp_path, monkeypatch):  # noqa: F
     assert not main_records(collect_ledger(paths.work_root))["experiment"].str.endswith("_p1").any()
 
 
+def test_forecast_comparisons_run_and_are_scored_on_the_same_rows(lab, tmp_path):  # noqa: F811
+    """2단계 P3 · 3단계 N2: the 1 s reference, 0.5 s raw, 0.5 s cycle-only and the recipe-plan run of one target, with
+    the record's setting, scored against each other on the same windows: the 0.5 s ones on the raw values (a
+    validation run with a time gap, where the 1 s bins restart, included), the planned one on the 1 s windows."""
+
+    from ald_lab import board, pairs
+    from ald_lab.report import ops
+    from ald_lab.report import opscharts as oc
+
+    paths, _ = lab
+    split = {"split_id": "fcx", "excluded": [], "test": ["standard_trace_006"],
+             "train": ["standard_trace_001", "standard_trace_003", "standard_trace_005"],
+             "validation": ["standard_trace_002", "standard_trace_004"]}  # 002 has a 4 s gap after row 300
+    split_path = tmp_path / "split_fcx.yaml"
+    split_path.write_text(yaml.safe_dump(split))
+    base = _config(tmp_path, split_path, seeds=[1, 2],
+                   models=[{"name": "patchtst", "params": {**SMALL, "d_model": 8, "d_ff": 16, "stride_seconds": 2}}])
+    run_experiment(base, paths, devices=["cpu"])
+    spec = hpo.load_study(_study(tmp_path, base, name="fc", trials=1, enqueue=[],
+                                 enqueue_from={"experiment": "synthetic", "min_seeds": 2}))
+    docs = hpo.fcx_docs(spec, paths, variants=["1s", "05", "05cyc", "plan"], use_best=False, seeds=[1, 2])
+    assert [d["name"] for d in docs] == ["fcx_VG11_cur_1s", "fcx_VG11_cur_05", "fcx_VG11_cur_05cyc", "fcx_VG11_cur_plan"]
+    assert docs[1]["data"]["sample_seconds"] == 0.5 and docs[2]["data"]["region"] == "cycle"
+    assert docs[3]["models"][0]["params"]["plan"] is True and "plan" not in docs[0]["models"][0]["params"]
+    assert docs[0]["study"] == "hpo_fcx:VG11" and docs[0]["models"][0]["params"]["d_model"] == 8
+    assert hpo.request_label({"name": "fcx_VG11_cur_05"}) == ("0.5초 비교", None)
+    assert hpo.request_label({"name": "fcx_VG11_best_cv2_plan"}) == ("미래 step 계획", None)
+    assert hpo.fcx_parts("fcx_MFCMon_L.POS_best_cv3_05cyc") == {"target": "MFCMon_L.POS", "tag": "best", "fold": 3,
+                                                                "variant": "05cyc"}
+    assert hpo.fcx_name("VG11", "best", "05", 2) == "fcx_VG11_best_cv2_05" and hpo.fcx_parts("fcx_VG11_x_05") is None
+    with pytest.raises(hpo.StudyError):
+        hpo.fcx_docs(spec, paths, variants=["2s"], use_best=False)
+    for doc in docs:
+        file = tmp_path / f"{doc['name']}.yaml"
+        file.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        run_experiment(file, paths, devices=["cpu"])
+    assert not main_records(collect_ledger(paths.work_root))["experiment"].str.startswith("fcx_").any()
+
+    found = pairs.refresh(paths, folder=tmp_path / "no_studies")["fcx"]["VG11|cur"]
+    unit = found["units"]["validation"]
+    windows = {}
+    for d in docs:
+        exp_dir = next((paths.work_root / "experiments" / d["name"]).iterdir())
+        jobs = [j for j in json.loads((exp_dir / "jobs.json").read_text()) if j["label"] == "patchtst_cur"]
+        windows[d["name"]] = len(pd.read_parquet(exp_dir / "jobs" / jobs[0]["job_id"] / "predictions_val.parquet"))
+    half, one = unit["half"], unit["one"]
+    # every 1 s window found the raw row it ends on, the run with the gap too, and the 0.5 s window ending there
+    assert half["one_dropped"] == 0 and half["runs"] == 2 and half["windows"] == windows["fcx_VG11_cur_1s"]
+    assert windows["fcx_VG11_cur_05"] > 1.9 * windows["fcx_VG11_cur_1s"] and half["in_dropped"] == 0
+    assert 0 < half["in_share"] < 1 and set(half["variants"]) == {"1s", "05", "05cyc"}
+    assert one["windows"] == windows["fcx_VG11_cur_1s"] == windows["fcx_VG11_cur_plan"]
+    for block in (half, one):
+        for v in block["variants"].values():
+            assert v["seeds"] == [1, 2] and all(x > 0 for x in v["all"])
+    # 사이클 전용 differs from 0.5초 원본 inside the cycles only
+    assert half["variants"]["05cyc"]["out"] == half["variants"]["05"]["out"]
+    assert half["variants"]["05cyc"]["in"] != half["variants"]["05"]["in"]
+    change = pairs.fcx_change(found, "05")
+    assert change["basis"] == "validation" and change["band"] >= pairs.FCX_MIN_PCT
+    assert change["verdict"] in ("better", "worse", "same") and change["seeds"] == 2
+    text = (paths.work_root / "reports" / pairs.TEXT_NAME).read_text(encoding="utf-8")
+    assert "## 미래값 예측 비교" in text and "[VG11] 지금 설정" in text and "0.5초 사이클 전용" in text
+    # the board and the progress screen
+    rows = board.fcx_rows({"fcx": {"VG11|cur": found}}, [])
+    assert [(r["title"], r["setting"], r["unit"]) for r in rows] == [("VG11", "지금 설정", "Torr")]
+    assert {c["state"] for c in rows[0]["cells"].values()} <= {"better", "worse", "same"}
+    assert all(c["in_change"] is not None and c["out_change"] is not None for c in rows[0]["cells"].values())
+    svg = oc.fcx_grid(rows, ops.FCX_WORDS)
+    assert "0.5초 원본" in svg and "미래 step 계획값" in svg and "오차 1초" in svg and "Torr" in svg
+    assert "사이클 안" in svg and ", 밖 " in svg  # P3 works inside the cycles, N2 mostly outside: both on hover
+    card = ops.z_fcx({"pairs": {"fcx": {"VG11|cur": found}}, "requests": []})
+    assert "미래값 예측 방식 비교" in card and "칸 3 / 3 끝남" in card and "모두 끝남" in card
+
+
 def test_cv_candidates_are_confirmed_gains_without_a_check(lab, tmp_path, monkeypatch):  # noqa: F811
     from ald_lab.report.lab import hpo_html
     from ald_lab.server import Lab

@@ -271,3 +271,87 @@ def test_spread_and_p1_from_the_report_to_the_screens(study_lab, lab, tmp_path, 
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+REPORT_3 = {
+    "id": "t3", "date": "2026-12-22", "title": "비교 보고", "scope": "합성 데이터",
+    "sections": [{"heading": "의미", "text": ["P3와 N2"]}],
+    "proposals": [
+        {"id": "p3", "title": "0.5초 비교", "why": "0.5초로 배우면 나은지",
+         "action": {"kind": "fcx", "variants": ["05", "05cyc"], "targets": ["VG11", "TempAct_C"]}},
+        {"id": "n2", "title": "미래 step 계획값", "why": "계획값을 넣으면 나은지",
+         "action": {"kind": "fcx", "variants": ["plan"], "targets": ["VG11", "TempAct_C"]}},
+    ],
+}
+
+
+def test_forecast_comparisons_from_the_report_to_the_queue(study_lab, lab, tmp_path, monkeypatch):  # noqa: F811
+    """P3 and N2 go target by target with the setting in use: a study's adopted setting once decided (its confirmed
+    gain waits for the decision), a target without a study its own record's. Their shared 1 s reference is queued
+    once; the queue shows a target's runs as one line and the progress screen gets a target × way grid."""
+
+    from ald_lab import hpo
+    from ald_lab.report import ops
+    from ald_lab.server import Lab, make_handler
+    from ald_lab.training.runner import run_experiment
+
+    from .test_hpo import SMALL
+    from .test_server import _http
+    from .test_training import _config
+
+    paths = study_lab
+    _, split_path = lab
+    more = tmp_path / "more"
+    more.mkdir()
+    run_experiment(_config(more, split_path, targets=["TempAct_C"], seeds=[1, 2], models=[
+        {"name": "patchtst", "params": {**SMALL, "d_model": 8, "d_ff": 16, "stride_seconds": 2}}]),
+        paths, devices=["cpu"])  # TempAct_C has no study: its record is the setting compared
+    (board.REPORTS_DIR / "2026-12-22_t3.yaml").write_text(yaml.safe_dump(REPORT_3, allow_unicode=True), encoding="utf-8")
+    record_run = hpo.record_run
+
+    def ten_minutes(*args, **kwargs):  # the synthetic record trains in a second: the estimates would round to 0.0
+        row = record_run(*args, **kwargs)
+        return {**row, "fit_minutes": 10.0} if row else row
+
+    monkeypatch.setattr(hpo, "record_run", ten_minutes)
+    server = Lab(paths, examples=False)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(server))
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        _http(port, "/api/settings", {"gpus": "cpu"})
+        before = ops.zones(ops.gather(paths), live=True)
+        props = before["decide-props"]
+        assert "대상 1개: 온도 C (지금 설정)" in props and "결정을 기다리는 탐색" in props  # VG11: gain undecided
+        assert "요청 3건" in props and "요청 2건" in props and "1초 기준 1건은 다른 미래값 비교 제안과 같이 씀" in props
+        assert "2건 · 요청 4건" in before["decide-acts"]  # checked together, the 1 s reference counts once
+        assert "data-shared=" in props
+        out = _http(port, "/api/proposals/queue", {"report": "t3", "ids": ["p3", "n2"]})
+        assert [d["id"] for d in out["done"]] == ["p3", "n2"] and len(out["ids"]) == 4, out["skipped"]
+        queued = {q["name"]: q for q in launch.list_requests(paths.work_root)}
+        assert sorted(queued) == ["fcx_TempAct_C_cur_05", "fcx_TempAct_C_cur_05cyc", "fcx_TempAct_C_cur_1s",
+                                  "fcx_TempAct_C_cur_plan"]  # the 1 s reference once for both proposals
+        minutes = {n: q["estimate_minutes"] for n, q in queued.items()}
+        # on cpu the 4 seeds train one after another: 4 rounds of the record's 10 minutes, times the way's factor
+        assert minutes["fcx_TempAct_C_cur_1s"] == pytest.approx(40.0)
+        assert minutes["fcx_TempAct_C_cur_05"] == pytest.approx(60.0)
+        assert minutes["fcx_TempAct_C_cur_plan"] == pytest.approx(42.0)
+        state = ops.gather(paths)
+        zones = ops.zones(state, live=True)
+        assert "온도 C 미래값 비교 (1초 기준 · 0.5초 원본 · 0.5초 사이클 전용 · 미래 step 계획값) · 4건" in zones["launch-queue"]
+        assert "온도 C · 지금 설정" in zones["progress-fcx"] and "대기" in zones["progress-fcx"]
+        assert "미래값 비교 (P3 · N2)" in zones["progress-gantt"] and "미래값 비교" in zones["launch-timeline"]
+        assert ops.check_title("0.5초 비교", None, "fcx_TempAct_C_cur_cv2_05", state) == "온도 C 미래값 0.5초 원본 · 교차검증 2"
+        again = _http(port, "/api/proposals/queue", {"report": "t3", "ids": ["p3"]})["error"]
+        assert "결정 기다림 1개 · 대기열에 있음 1개" in again
+        # adopted: VG11 goes with the study's best setting
+        _http(port, "/api/decide", {"kind": "adopt", "target": "opsy"})
+        out = _http(port, "/api/proposals/queue", {"report": "t3", "ids": ["p3"], "undo": True})
+        names = sorted(q["name"] for q in launch.list_requests(paths.work_root) if q["id"] in out["ids"])
+        assert names == ["fcx_VG11_best_05", "fcx_VG11_best_05cyc", "fcx_VG11_best_1s"], out["skipped"]
+        doc = yaml.safe_load(next((paths.work_root / "queue").glob("*/experiment.yaml")).read_text(encoding="utf-8"))
+        assert doc["study"].startswith("hpo_fcx:")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+

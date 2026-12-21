@@ -745,3 +745,80 @@ def test_run_drift_script(lab, monkeypatch):
     types = json.loads((paths.work_root / "reports" / "run_types.json").read_text(encoding="utf-8"))["runs"]
     assert set(types) == {r for r, part in RUNS.items() if part != "test"}
     assert {v["type"] for v in types.values()} <= {"easy", "hard"}
+
+
+def test_plan_inputs_give_the_forecast_the_recipe_plan(lab, tmp_path):
+    """3단계 N2: the recipe plan (now and at each horizon) enters the head only, from train runs, and the final test
+    and a package rebuild the same columns from the saved template and step plan."""
+    from ald_lab.models.classic import RecipeTemplate, StepSchedule, plan_columns
+    from ald_lab.models.deep import plan_width
+
+    paths, split_path = lab
+    split = load_split(split_path)
+    bundle = build_bundle(paths, split, "train", sample_seconds=1.0, columns=["VG11", "TempAct_C"])
+    y = np.asarray(bundle.values[:, :1])
+    template = RecipeTemplate().fit(bundle, y)
+    plan = StepSchedule(cap=1200).fit(bundle)
+    cols = plan_columns(bundle, template, plan, (2, 8))
+    assert cols.shape == (bundle.n_rows, 3) and np.isfinite(cols).all()
+    assert np.allclose(cols[:, 0], template.values(bundle)[:, 0])  # now: the row's own step and position
+    keys, pos = plan.future(np.asarray(bundle.step_key), np.asarray(bundle.step_pos), np.array([8]))
+    assert np.allclose(cols[:, 2], template.lookup(keys[:, 0], pos[:, 0])[:, 0])  # the schedule baseline's forecast
+    assert plan_width({"plan": True}, 2) == 3 and plan_width({}, 2) == 0
+
+    # the plan skips RevIN and the backbone: changing a plan column before the last row changes nothing
+    model = build_deep_model("patchtst", {"patch_len": 4, "stride": 2, "d_model": 8, "n_heads": 2, "n_layers": 1,
+                                          "d_ff": 16, "channel_mode": "mixing", "plan": True},
+                             n_channels=5, context=16, n_horizons=2, n_targets=1, target_channels=[0]).eval()
+    x = torch.randn(3, 16, 5)
+    other = x.clone()
+    other[:, :-1, 2:] += 5.0
+    assert torch.allclose(model(x), model(other), atol=1e-5)
+    moved = x.clone()
+    moved[:, -1, 3] += 5.0
+    assert not torch.allclose(model(x), model(moved))
+    with pytest.raises(ValueError, match="flatten head"):
+        build_deep_model("dlinear", {"kernel": 5, "d_rep": 8, "plan": True, "head": "channel"}, n_channels=5,
+                         context=16, n_horizons=2, n_targets=1, target_channels=[0])
+
+    config = _config(tmp_path, split_path, name="plan", window={"context_seconds": 16, "horizons_seconds": [2, 8]},
+                     models=[{"name": "patchtst", "label": "plain", "params": {
+                         "patch_seconds": 4, "stride_seconds": 2, "d_model": 16, "n_heads": 2, "n_layers": 1,
+                         "d_ff": 32, "channel_mode": "mixing"}},
+                             {"name": "patchtst", "label": "planned", "params": {
+                                 "patch_seconds": 4, "stride_seconds": 2, "d_model": 16, "n_heads": 2, "n_layers": 1,
+                                 "d_ff": 32, "channel_mode": "mixing", "plan": True}}])
+    exp_dir = run_experiment(config, paths, devices=["cpu"])
+    results = pd.read_csv(exp_dir / "results.csv")
+    assert (results["status"] == "ok").all(), results.get("error")
+    job = exp_dir / results.loc[results["label"] == "planned", "job_dir"].iloc[0]
+    saved = torch.load(job / "model.pt", weights_only=False)["model_config"]
+    assert saved["n_channels"] == results.loc[results["label"] == "planned", "n_inputs"].iloc[0] + 3
+    assert (job / "schedule.json").is_file() and (job / "template.parquet").is_file()
+    # the final test's path (and a package's) rebuilds the plan columns: it reproduces the validation predictions
+    from ald_lab.data.columns import load_column_dictionary
+    from ald_lab.training.prepare import usable_columns
+    from ald_lab.training.runner import load_predictor, predict_job, window_set_for_job
+
+    val = build_bundle(paths, split, "validation", sample_seconds=1.0,
+                       columns=usable_columns(load_column_dictionary()[0]))
+    doc, model = load_predictor(job, "cpu")
+    ws = window_set_for_job(doc, val, "cpu")
+    again = predict_job(job, doc, model, ws, val, load_experiment(exp_dir / "experiment.yaml"))
+    from ald_lab.training.windows import Scaler
+
+    scaler = Scaler.from_dict(doc["scaler"])
+    again = scaler.inverse(again, [scaler.columns.index("VG11")])
+    saved_val = pd.read_parquet(job / "predictions_val.parquet")
+    assert np.allclose(again[:, 1, 0], saved_val["pred_8s"].to_numpy(), atol=1e-4)
+    test = run_final_test(exp_dir, paths, device="cpu", scope="all")
+    assert "patchtst" in set(test["model"])
+
+    from ald_lab.training.export import PACKAGE_FILES
+
+    assert "schedule.json" in PACKAGE_FILES
+    with pytest.raises(ValueError, match="forecasts only"):
+        from ald_lab.training.runner import job_settings
+
+        job_settings(load_experiment(_config(tmp_path, split_path, name="vsplan", task="virtual_sensor")),
+                     {"plan": True}, "patchtst", 4)

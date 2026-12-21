@@ -32,7 +32,7 @@ import torch
 from ..data.columns import load_column_dictionary
 from ..data.splits import RunSplit, load_split
 from ..journal import Journal
-from ..models.classic import CLASSIC_REGISTRY, RecipeTemplate, StepSchedule
+from ..models.classic import CLASSIC_REGISTRY, RecipeTemplate, StepSchedule, plan_columns
 from ..models.deep import build_deep_model, count_parameters, resolve_params
 from ..paths import LabPaths
 from .config import (
@@ -49,7 +49,7 @@ from .evaluate import describe, improvement, regression_metrics
 from .prepare import POSITION_CAP_ROWS, Bundle, build_bundle, load_bundle, usable_columns
 from .trainer import TrainSettings, predict, train_model
 from .windows import (Scaler, WindowSet, constant_columns, fit_scaler, offset_targets, residual_scale, window_ends,
-                      with_recency_weights)
+                      with_plan, with_recency_weights)
 from .windows import near_copies as find_near_copies
 
 PREDICTION_SAMPLE_ROWS = 25_000
@@ -101,6 +101,8 @@ def job_settings(cfg: ExperimentConfig, job_params: dict[str, Any], model: str,
         residual = "template" if cfg.task == "virtual_sensor" else "none"
     if residual not in ("template", "none"):
         raise ValueError(f"deep models support residual: auto | template | none, not {residual!r}")
+    if job_params.get("plan") and cfg.task != "forecast":
+        raise ValueError("plan (미래 step 계획값) is for forecasts only")
     params = resolve_params({k: v for k, v in job_params.items()
                              if not k.startswith("train.") and k != "residual"}, cfg.sample_seconds)
     cap = None
@@ -154,6 +156,7 @@ class TargetData:
     val: WindowSet
     target_channels: list[int] | None
     template: RecipeTemplate | None = None
+    plan: tuple[WindowSet, WindowSet, StepSchedule] | None = None
 
     def attach_template(self, train_bundle: Bundle, val_bundle: Bundle) -> RecipeTemplate:
         if self.template is None:
@@ -173,6 +176,21 @@ class TargetData:
             ws.recipe, ws.schedule = self.template, plan
             ws.step_key, ws.step_pos = np.asarray(bundle.step_key), np.asarray(bundle.step_pos)
         return plan
+
+    def plan_windows(self, train_bundle: Bundle, val_bundle: Bundle,
+                     horizons: tuple[int, ...]) -> tuple[WindowSet, WindowSet, StepSchedule]:
+        """Train and validation windows with the recipe plan columns appended (3단계 N2, ``plan: true``): the
+        recipe mean now and at each horizon where the plan puts the run (:func:`plan_columns`), from the train
+        runs' template and step plan. Built once per target; the seeds share it."""
+
+        if self.plan is None:
+            self.attach_template(train_bundle, val_bundle)
+            cap = POSITION_CAP_ROWS // max(1, round(train_bundle.sample_seconds / 0.5))
+            schedule = StepSchedule(cap).fit(train_bundle)
+            assert self.template is not None
+            self.plan = (with_plan(self.train, plan_columns(train_bundle, self.template, schedule, horizons)),
+                         with_plan(self.val, plan_columns(val_bundle, self.template, schedule, horizons)), schedule)
+        return self.plan
 
 
 class DataCache:
@@ -327,17 +345,21 @@ def run_job(
             settings, params, residual, note = job_settings(cfg, job.params, job.model, len(data.inputs))
             torch.manual_seed(job.seed)  # initial weights follow the job's seed
             np.random.seed(job.seed)
-            model_config = {"name": job.model, "params": params, "n_channels": len(data.inputs),
+            train_ws, val_ws, scale = data.train, data.val, 1.0
+            schedule = None
+            if params.get("plan"):  # 3단계 N2: the recipe plan as extra input columns
+                train_ws, val_ws, schedule = data.plan_windows(cache.train_bundle, cache.val_bundle,
+                                                               tuple(cfg.horizon_steps))
+            model_config = {"name": job.model, "params": params, "n_channels": train_ws.n_channels,
                             "context": cfg.context_steps, "n_horizons": len(cfg.horizon_steps), "n_targets": 1,
                             "target_channels": data.target_channels, "residual": residual}
-            train_ws, val_ws, scale = data.train, data.val, 1.0
             if residual == "template":
                 data.attach_template(cache.train_bundle, cache.val_bundle)
                 scale = residual_scale(data.train, data.train.template)
                 model_config["residual_scale"] = scale
-                train_ws = offset_targets(data.train, data.train.template, scale)
-                val_ws = offset_targets(data.val, data.val.template, scale)
-            model = build_deep_model(job.model, params, n_channels=len(data.inputs), context=cfg.context_steps,
+                train_ws = offset_targets(train_ws, data.train.template, scale)
+                val_ws = offset_targets(val_ws, data.val.template, scale)
+            model = build_deep_model(job.model, params, n_channels=train_ws.n_channels, context=cfg.context_steps,
                                      n_horizons=len(cfg.horizon_steps), n_targets=1,
                                      target_channels=data.target_channels)
             n_params = count_parameters(model)
@@ -346,6 +368,8 @@ def run_job(
                 log(note)
             if residual == "template":
                 log("target: correction to the recipe template")
+            if schedule is not None:
+                log(f"inputs + recipe plan ({model_config['n_channels'] - len(data.inputs)} columns: now and each horizon)")
             if settings.recency_halflife_runs > 0:
                 train_ws = with_recency_weights(train_ws, cache.train_bundle, settings.recency_halflife_runs)
             training = train_model(model, train_ws, val_ws, settings, seed=job.seed, log=log, on_epoch=on_epoch)
@@ -357,6 +381,10 @@ def run_job(
                 pred = pred * scale + data.val.template[data.val.target_rows(val_idx)]
                 if save_artifacts:
                     data.template.save(job_dir)
+            if schedule is not None and save_artifacts:  # the final test and packages rebuild the plan columns
+                assert data.template is not None
+                data.template.save(job_dir)
+                schedule.save(job_dir)
             if save_artifacts:
                 torch.save({"state_dict": model.state_dict(), "model_config": model_config}, job_dir / "model.pt")
             (job_dir / "history.json").write_text(json.dumps(training["history"], indent=1))
@@ -755,7 +783,10 @@ def predict_job(job_dir: Path, doc: dict[str, Any], model: Any, ws: WindowSet, b
     idx = np.arange(len(ws))
     target = doc["job"]["target"]
     if doc["job"]["kind"] == "deep":
-        settings, _, residual, _ = job_settings(cfg, doc["job"]["params"], doc["job"]["model"], len(doc["inputs"]))
+        settings, params, residual, _ = job_settings(cfg, doc["job"]["params"], doc["job"]["model"], len(doc["inputs"]))
+        if params.get("plan"):
+            ws = with_plan(ws, plan_columns(bundle, RecipeTemplate.load(job_dir), StepSchedule.load(job_dir),
+                                            ws.horizons))
         pred = predict(model, ws, idx, batch_size=settings.eval_batch_size, amp=settings.amp)
         if residual == "template":
             template = RecipeTemplate.load(job_dir).values(bundle)

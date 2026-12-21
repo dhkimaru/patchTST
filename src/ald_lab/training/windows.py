@@ -194,6 +194,16 @@ def offset_targets(ws: WindowSet, offset: np.ndarray, scale: float = 1.0) -> Win
     return out
 
 
+def with_plan(ws: WindowSet, columns: np.ndarray) -> WindowSet:
+    """The same windows with ``columns`` ``(rows, F)`` appended to the inputs (the recipe plan of 3단계 N2, read by
+    the model at each window's last row). A shallow copy: the cached window set keeps its own inputs."""
+
+    out = copy.copy(ws)
+    out.x = torch.cat([ws.x, torch.as_tensor(np.ascontiguousarray(columns), dtype=torch.float32,
+                                             device=ws.device)], dim=1)
+    return out
+
+
 def with_recency_weights(ws: WindowSet, bundle: Bundle, halflife_runs: float) -> WindowSet:
     """The same windows with sampling weights ``0.5 ** (age / halflife_runs)``; age 0 = the newest training run.
 

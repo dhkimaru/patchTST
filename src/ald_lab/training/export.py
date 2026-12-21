@@ -29,7 +29,7 @@ from .selection import selected_jobs, weight_files
 PACKAGE_FILES = (
     "job.json", "metrics_validation.json", "metrics_test.json", "history.json", "train.log",
     "model.pt", "classic.json", "ridge.npz", "lightgbm.joblib",
-    "template.parquet", "template_step.parquet", "template_overall.json",
+    "template.parquet", "template_step.parquet", "template_overall.json", "schedule.json",
 )
 
 

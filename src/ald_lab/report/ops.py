@@ -13,6 +13,7 @@ Everything comes from :func:`gather` (studies, queue, decisions, reports) and :m
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -24,6 +25,7 @@ from typing import Any
 import pandas as pd
 
 from .. import board
+from ..pairs import read_pairs
 from . import opscharts as oc
 
 SCREENS = (  # (section id, name, what is on it); the sidebar puts a thin line between 현황 · 할 일 · 기록
@@ -49,13 +51,16 @@ BUTTON_ICONS = {
     "log": '<path d="M5 6h14M5 10h14M5 14h9M5 18h6"/>',
 }
 ROLE_CLASS = {"search": "o-search", "confirm": "o-confirm", "cv": "o-cv", "refcheck": "o-ref", "spread": "o-spread",
-              "ablation": "o-abl", "other": "o-other"}
+              "ablation": "o-abl", "compare": "o-cmp", "other": "o-other"}
 ROLE_WORDS = {"search": "탐색", "confirm": "확정", "cv": "교차검증", "refcheck": "재현 확인", "spread": "설정 전파",
-              "ablation": "신호 빼기", "other": "실험"}
+              "ablation": "신호 빼기", "compare": "미래값 비교", "other": "실험"}
 ACTION_CLASS = {"cv_check": "o-cv", "studies": "o-search", "top": "o-confirm", "experiments": "o-other",
-                "spread": "o-spread", "ablation": "o-abl"}
+                "spread": "o-spread", "ablation": "o-abl", "fcx": "o-cmp"}
 KIND_SHORT = {"극한 탐색": "탐색", "상위 5개 확정": "확정", "교차검증 확인": "교차검증", "재현 확인": "재현 확인",
               "전파 확인": "전파", "신호 묶음 빼기": "신호 빼기"}
+FCX_WORDS = {"1s": "1초 기준", "05": "0.5초 원본", "05cyc": "0.5초 사이클 전용", "plan": "미래 step 계획값"}
+FCX_STATES = {"better": "좋아짐", "worse": "나빠짐", "same": "차이 작음", "run": "진행 중", "wait": "대기", "calc": "계산 중",
+              "fail": "실패", "none": "안 넣음"}
 OUTCOME_DOT = {"good": "good", "warn": "warn", "run": "run", "bad": "bad"}
 MULTIPLE_GROUPS = ((("cycle",), "가상 센서 · 0.5초 사이클 전용", "사이클 안 MAE"),
                    (("full05",), "가상 센서 · 0.5초 공정 전체", "사이클 밖 MAE"),
@@ -182,11 +187,16 @@ def gather(paths: Any, *, ledger: pd.DataFrame | None = None, now: datetime | No
     except Exception as exc:  # noqa: BLE001  (설정 전파 is shown when it can be read; the rest still shows)
         spreads, error = [], (error + " · " if error else "") + f"설정 전파: {type(exc).__name__}: {exc}"
     gpus = [g.strip() for g in os.environ.get("GPUS", "0,1,2,3").split(",") if g.strip()]
+    measured = read_pairs(work_root)  # 0.5초 조합 실측 and per-run errors (the lab server keeps it current)
+    for v in [*views, *spreads]:
+        if "name" in v:
+            v["runs"] = ((measured or {}).get("runs") or {}).get(v["name"])
     return {"now": now, "work_root": work_root, "error": error, "rows": rows, "plan": plan, "requests": requests,
-            "log": log, "views": views, "spreads": spreads,
+            "log": log, "views": views, "spreads": spreads, "pairs": measured,
             "by_name": {v["name"]: v for v in [*views, *spreads] if "name" in v},
             "reports": board.load_reports() if reports is None else reports,
-            "ctx": board.proposal_context(views, requests, log), "settings": board.read_settings(work_root),
+            "ctx": board.proposal_context(views, requests, log, measured=measured),
+            "settings": board.read_settings(work_root),
             "ledger": ledger if ledger is not None else pd.DataFrame(), "worker": worker_running(work_root),
             "gpus": gpus}
 
@@ -207,12 +217,16 @@ def spread_label(name: str, state: dict[str, Any]) -> str:
 def check_title(kind: str, study: str | None, name: str, state: dict[str, Any]) -> str | None:
     """A request of a study in words: '<study title> 탐색', '… 교차검증', '<target> · <study> 설정 전파' …"""
 
-    from ..hpo import spread_parts
+    from ..hpo import fcx_parts, spread_parts
 
     if kind == "전파 확인":
         parts = spread_parts(name)
         if parts:
             return f"{spread_label(parts['name'], state)} 전파"
+    fcx = fcx_parts(name)
+    if fcx:
+        fold = f" · 교차검증 {fcx['fold']}" if fcx["fold"] else ""
+        return f"{board.short_target(fcx['target'])} 미래값 {FCX_WORDS[fcx['variant']]}{fold}"
     view = state["by_name"].get(study or "")
     if view and view.get("title"):
         return f"{view['title']} {KIND_SHORT.get(kind, kind or '')}".strip()
@@ -278,20 +292,46 @@ def ghosts(state: dict[str, Any]) -> list[dict[str, Any]]:
     start = queue_end(state) or state["now"]
     start = max(start, state["now"])
     out = []
+    seen: set[str] = set()
     for p in report["proposals"]:
         s = board.proposal_state(p, state["ctx"])
         if not s["ok"]:
             continue
-        minutes = s["minutes"] if s["minutes"] is not None else (float(p["hours"]) * 60 if p.get("hours") else None)
+        requests, minutes = picked_totals([s], seen)
+        if minutes is None and p.get("hours"):
+            minutes = float(p["hours"]) * 60
         length = timedelta(minutes=minutes if minutes is not None else 60)
         end = start + length
         when = f"넣으면 {_day(end)} {end:%H}시쯤 끝" if minutes is not None else "끝 시각 모름"
         out.append({"key": f"{report['id']}:{p['id']}", "short": p["short"], "start": start, "end": end,
-                    "cls": ACTION_CLASS.get((p.get("action") or {}).get("kind"), "o-other"), "requests": s["requests"],
+                    "cls": ACTION_CLASS.get((p.get("action") or {}).get("kind"), "o-other"), "requests": requests,
                     "minutes": minutes,
-                    "note": f"아직 안 넣음 · 요청 {s['requests']}건 · {board.hours_text(minutes)} · {when}"})
+                    "note": f"아직 안 넣음 · 요청 {requests}건 · {board.hours_text(minutes)} · {when}"})
         start = end
     return out
+
+
+def picked_totals(states: list[dict[str, Any]], seen: set[str] | None = None) -> tuple[int, float | None]:
+    """Requests and minutes of proposals checked together, a run two of them share (the 1초 기준 of the 미래값 비교
+    proposals) counted once. ``seen`` carries the shared runs already counted (None: minutes partly unknown)."""
+
+    seen = set() if seen is None else seen
+    requests, minutes, unknown = 0, 0.0, False
+    for s in states:
+        requests += s["requests"]
+        unknown = unknown or s["minutes"] is None
+        minutes += s["minutes"] or 0.0
+        for name, m in (s.get("shared") or {}).items():
+            if name in seen:
+                requests -= 1
+                minutes -= m or 0.0
+            seen.add(name)
+    return requests, None if unknown else minutes
+
+
+def _shared_attr(s: dict[str, Any]) -> str:
+    shared = {n: (round(m, 2) if m is not None and math.isfinite(m) else None) for n, m in (s.get("shared") or {}).items()}
+    return f' data-shared="{_e(json.dumps(shared, ensure_ascii=False))}"' if shared else ""
 
 
 # ----------------------------------------------------------------------------- top bar and badges
@@ -347,6 +387,8 @@ def badges(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def gantt_note(line: dict[str, Any], state: dict[str, Any]) -> tuple[str, bool]:
     out = line["outcome"]
+    if line.get("note"):  # a line of runs without a study (미래값 비교)
+        return line["note"], out["cls"] == "run"
     row = state["by_name"].get(line["name"]) or {}
     if out["cls"] == "run":
         end = board._t(row.get("end_at"))
@@ -407,18 +449,35 @@ def z_gantt(state: dict[str, Any]) -> str:
     head = (f'실험 일정 <span class="o-cnt">{t0:%m-%d} ~ {t1 - timedelta(minutes=1):%m-%d} · 요청 {len(in_window)}건 · '
             f"실패 {failed}</span>")
     sub = f"한 줄이 탐색 하나 · 확정 %는 검증 run, 채택 %는 교차검증 평균 (기록 대비) · {rest}"
+    compare = any(s["role"] == "compare" for ln in lines for s in ln["spans"]) or any(g["cls"] == "o-cmp" for g in extra)
     right = legend([("o-k-search", "탐색"), ("o-k-confirm", "상위 5개 확정"), ("o-k-cv", "교차검증"),
-                    ("o-k-ref", "재현 확인"), ("o-k-spread", "설정 전파"), ("o-k-abl", "신호 빼기"),
-                    ("o-k-dash", "제안 · 아직 안 넣음"), ("o-k-now", "지금"), ("o-k-warn", "대기열 빔")])
+                    ("o-k-ref", "재현 확인"), ("o-k-spread", "설정 전파"), ("o-k-abl", "신호 빼기")]
+                   + ([("o-k-cmp", "미래값 비교")] if compare else [])
+                   + [("o-k-dash", "제안 · 아직 안 넣음"), ("o-k-now", "지금"), ("o-k-warn", "대기열 빔")])
     return card(head, svg, sub=sub, right=right)
 
 
 def z_pairs(state: dict[str, Any]) -> str:
-    items = board.pair_changes(state["views"], state["ledger"])
+    """The 0.5 s pair per signal and the 1 s models with the settings in use against the current settings, measured
+    from the saved predictions (:mod:`ald_lab.pairs`; the estimate from the confirmed values until the first
+    measurement), with what the open decisions would add."""
+
+    measured = state.get("pairs")
+    items = board.pair_changes([*state["views"], *state.get("spreads", [])], state["ledger"], measured)
     body = (oc.change_bars(items) if items else
             '<p class="o-empty">확정 결과(seed 3개)가 생기면 신호별 조합 오차가 그려집니다.</p>')
-    return card("가상 센서 0.5초 조합 오차 변화", f'<div class="o-fig">{body}</div>',
-                sub="사이클 전용 + 공정 전체 모델을 0.5초 조합으로 썼을 때 · 확정값으로 계산한 추정 · 검증 run · 회색은 개선 없음")
+    if measured is None:
+        sub = "0.5초 조합은 확정값으로 계산한 추정 (검증 run) · 실측은 서버가 저장된 예측으로 곧 계산"
+    else:
+        when = board._t(measured.get("updated"))
+        sub = ("채택한 설정 대 지금 설정 · 사이클 안 · 밖 합침 · 저장된 예측으로 실측"
+               f"{f' ({when:%m-%d %H:%M})' if when else ''} · 막대에 마우스를 올리면 오차값")
+    bases = {i.get("basis") for i in items if i.get("change") is not None}
+    solid = [w for b, w in (("cv", "교차검증 5묶음"), ("est", "확정값 추정")) if b in bases]
+    keys = ([("o-k-search", " · ".join(solid))] if solid else []) + \
+        ([("o-k-searchl", "검증 run")] if "validation" in bases else []) + \
+        ([("o-k-ghost", "결정 전 포함")] if any(i.get("potential") is not None for i in items) else [])
+    return card("가상 센서 0.5초 조합 오차 변화", f'<div class="o-fig">{body}</div>{legend(keys) if keys else ""}', sub=sub)
 
 
 def z_forecast(state: dict[str, Any]) -> str:
@@ -496,6 +555,28 @@ def z_p1(state: dict[str, Any]) -> str:
     return card(f'{title} <span class="o-cnt">대상 {len(rows)}개 × 묶음 9개</span>', body, sub=sub)
 
 
+def z_fcx(state: dict[str, Any]) -> str:
+    """2단계 P3 · 3단계 N2: per forecast target, each way of forecasting against the 1 s runs of the same setting."""
+
+    rows = board.fcx_rows(state.get("pairs"), state["requests"])
+    title = "2단계 P3 · 3단계 N2 · 미래값 예측 방식 비교"
+    if not rows:
+        return card(title, '<p class="o-empty">미래값 비교 제안을 넣으면 대상 × 방식 칸이 생깁니다 '
+                    "(0.5초 원본 · 0.5초 사이클 전용 · 미래 step 계획값, 각각 같은 설정의 1초 실험과 비교).</p>")
+    cells = [c["state"] for r in rows for c in r["cells"].values() if c["state"] != "none"]
+    chip = (st("run", "진행 중") if "run" in cells else st("", "대기열에 있음") if "wait" in cells
+            else st("good", "모두 끝남") if cells and all(c in ("better", "worse", "same") for c in cells)
+            else st("", "계산 중") if "calc" in cells else st("", "넣을 것 있음"))
+    done = sum(1 for c in cells if c in ("better", "worse", "same"))
+    body = (f'<div class="o-fig o-wide">{oc.fcx_grid(rows, FCX_WORDS)}</div>'
+            + legend([("o-k-drop", "좋아짐"), ("o-k-worse", "나빠짐"), ("o-k-cell", "차이 작음"),
+                      ("o-k-cell o-k-dash", "대기 · 진행 중"), ("o-k-text", "- 안 넣음")]))
+    sub = (f"{chip} <span>칸 {done} / {len(cells)} 끝남 · 칸 = 같은 설정·seed 4개의 1초 실험 대비 오차 변화 (검증 run) · "
+           "0.5초 방식은 0.5초 원본 값으로, 계획값은 1초 값으로 잼 · 기준 ±max(5%, seed 편차 2배) 안이면 차이 작음 · "
+           "칸에 마우스를 올리면 오차값</span>")
+    return card(f'{title} <span class="o-cnt">대상 {len(rows)}개</span>', body, sub=sub)
+
+
 def _card_title(view: dict[str, Any], group: tuple[str, ...]) -> str:
     name = board.short_target(view.get("target", ""))
     if view.get("replaced_by"):
@@ -548,7 +629,8 @@ def progress_screen(state: dict[str, Any], zones: dict[str, str]) -> str:
             + zone("progress-gantt", zones["progress-gantt"])
             + '<div class="o-row3">' + zone("progress-pairs", zones["progress-pairs"])
             + zone("progress-forecast", zones["progress-forecast"]) + zone("progress-cv", zones["progress-cv"]) + "</div>"
-            + zone("progress-p1", zones["progress-p1"]) + zone("progress-multiples", zones["progress-multiples"]))
+            + zone("progress-p1", zones["progress-p1"]) + zone("progress-fcx", zones["progress-fcx"])
+            + zone("progress-multiples", zones["progress-multiples"]))
 
 
 # ----------------------------------------------------------------------------- 결정할 일
@@ -598,16 +680,22 @@ def proposal_rows(report: dict[str, Any], state: dict[str, Any], live: bool) -> 
             decided = state["ctx"].get("decided") or {}
             names = [f"{(state['by_name'].get(n) or {}).get('title') or n} "
                      f"({'채택한 설정' if decided.get(n) == 'adopt' else '지금 설정'})" for n in s["names"]]
-        if s["ok"] and kind in ("cv_check", "top", "studies", "spread", "ablation") and names:
+        elif s["ok"] and kind == "fcx":
+            names = [f"{board.short_target(i['target'])} ({'채택한 설정' if i['tag'] == 'best' else '지금 설정'})"
+                     for i in s.get("items") or []]
+        if s["ok"] and kind in ("cv_check", "top", "studies", "spread", "ablation", "fcx") and names:
             why += f'<div class="o-names">대상 {len(names)}개: {_e(" · ".join(names))}</div>'
         if s.get("note"):
             why += f'<div class="o-names">{_e(s["note"])}</div>'
+        if s["ok"] and s.get("shared"):
+            why += (f'<div class="o-names">1초 기준 {len(s["shared"])}건은 다른 미래값 비교 제안과 같이 씀 · '
+                    "함께 체크하면 한 번만 넣음</div>")
         if s["ok"]:
             meta = f"요청 {s['requests']}건 · {board.hours_text(s['minutes'])}"
             minutes = "" if s["minutes"] is None else f"{s['minutes']:.0f}"
             box = (f'<input type="checkbox" class="o-cb" data-prop="{_e(key)}" data-report="{_e(report["id"])}" '
-                   f'data-requests="{s["requests"]}" data-minutes="{minutes}"{" checked" if p["checked"] else ""}'
-                   f'{"" if live else " disabled"} aria-label="{_e(p["title"])}">')
+                   f'data-requests="{s["requests"]}" data-minutes="{minutes}"{_shared_attr(s)}'
+                   f'{" checked" if p["checked"] else ""}{"" if live else " disabled"} aria-label="{_e(p["title"])}">')
             cls = " on" if p["checked"] else ""
         else:
             later.append(f'<details class="o-prop off o-pline" data-key="prop-{_e(key)}"><summary>'
@@ -629,9 +717,9 @@ def proposal_actions(report: dict[str, Any], state: dict[str, Any], *, compact: 
     confirmed = report_confirmed(state, report)
     if ok:
         picked = [(p, s) for p, s in ok if p["checked"]]
-        minutes = [s["minutes"] for _, s in picked]
-        hours = board.hours_text(sum(minutes)) if picked and None not in minutes else "시간 일부 모름"
-        summary = f"{len(picked)}건 · 요청 {sum(s['requests'] for _, s in picked)}건 · {hours}" if picked else "체크한 제안 없음"
+        requests, minutes = picked_totals([s for _, s in picked])
+        hours = board.hours_text(minutes) if minutes is not None else "시간 일부 모름"
+        summary = f"{len(picked)}건 · 요청 {requests}건 · {hours}" if picked else "체크한 제안 없음"
         label = "체크한 제안 넣기" if compact else "제안대로 넣기"
         main = (f'<button type="button" class="o-btn o-live pri" data-act="props" data-report="{_e(rid)}"'
                 f'{"" if picked else " disabled"}>{icon("tick")}{label} · <span data-sum="{_e(rid)}">{_e(summary)}</span></button>')
@@ -809,11 +897,34 @@ def adoption_opinions(view: dict[str, Any], state: dict[str, Any]) -> tuple[list
     change = board._pct(top, record)
     if change is not None and summary:
         out.append(f"검증 run 확정값(seed 3개)은 {change:+.1f}%, 교차검증 평균은 {summary['mean']:+.1f}%입니다.")
-    if view.get("kind") == "cycle":
+    if measured_lines(view, state):
+        pass  # the measured pair change and per-run notes follow the opinions
+    elif view.get("kind") == "cycle":
         out.append("공정 전체 모델은 그대로라, 0.5초 조합의 사이클 밖 오차는 바뀌지 않습니다.")
     elif view.get("kind") == "full05":
         out.append("사이클 전용 모델은 그대로라, 0.5초 조합의 사이클 안 오차는 바뀌지 않습니다.")
     return out, True
+
+
+def measured_lines(view: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    """What the saved predictions say about a decision (:mod:`ald_lab.pairs`, kept current by the lab server):
+    the 0.5 s pair's change when this setting is adopted, and folds one validation run carries."""
+
+    out = []
+    effect = board.pair_effect(view, state["views"], state.get("pairs"))
+    if effect:
+        where = (f"교차검증 평균 {effect['change']:+.1f}% ({effect['wins']}/5 묶음에서 나음)" if effect["basis"] == "cv"
+                 else f"검증 run에서 {effect['change']:+.1f}% (교차검증 전)")
+        other = "공정 전체" if view.get("kind") == "cycle" else "사이클 전용"
+        out.append(f"0.5초 조합(사이클 안 · 밖 합침)으로는 {where}. {other} 모델은 "
+                   f"{'채택한 설정' if effect['other_tag'] == 'best' else '지금 설정'}, 사이클 안 비율 "
+                   f"{effect['in_share'] * 100:.0f}%.")
+    unit = view.get("unit") or "단위 미확인"
+    for note in board.fold_run_notes(view)[:2]:
+        out.append(f"묶음 {note['fold'][2:]}: {note['label']} 하나가 차이의 {note['weight'] * 100:.0f}% "
+                   f"(오차 지금 {_num(note['cur'])}, 새 {_num(note['best'])} {unit}). 그 run을 빼면 "
+                   f"{note['without']:+.1f}% (묶음 전체 {note['change']:+.1f}%).")
+    return out
 
 
 def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> str:
@@ -849,9 +960,10 @@ def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> st
                  "(4단계 조합에서 이 설정으로 묶음).</li>"
                  "<li>보류하면 이 대상은 지금 설정 그대로이고, 따로 탐색할지는 다음 보고에서 제안합니다.</li></ol>")
     else:
+        redraw = ("진행 현황의 0.5초 조합 그림이 이 설정으로 다시 그려지고(서버가 자동 계산), "
+                  if view.get("kind") in ("cycle", "full05") else "'채택 뒤'로 표시된 제안과 ")
         after = (f"<ol><li>{KEEP_WORDS}</li>"
-                 "<li>'채택 뒤'로 표시된 제안(0.5초 조합 다시 계산 등)과 이 탐색의 설정 전파 · 신호 묶음 빼기가 "
-                 "넣을 수 있게 바뀝니다.</li>"
+                 f"<li>{redraw}이 탐색의 설정 전파 · 신호 묶음 빼기를 넣을 수 있게 바뀝니다.</li>"
                  "<li>다음 단계(공정 조건 탐색)는 이 설정에서 시작합니다.</li></ol>")
     name = view["name"]
     memo = (f'<textarea class="o-memo o-live" data-memo="study:{_e(name)}" rows="2" '
@@ -863,7 +975,10 @@ def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> st
             + ("" if again else btn("다시 확인 · seed 2개 더", "decide", data={"kind": "recheck", "target": name},
                                     title="같은 5묶음을 seed 45 · 46으로 더 학습해 seed 5개로 다시 판정합니다 (요청 10건)"))
             + "</div>")
-    left = f'<div class="o-prose"><h4>{who}</h4><ul>' + "".join(f"<li>{_rich(o)}</li>" for o in opinions) + "</ul></div>"
+    seen = measured_lines(view, state)
+    left = (f'<div class="o-prose"><h4>{who}</h4><ul>' + "".join(f"<li>{_rich(o)}</li>" for o in opinions) + "</ul>"
+            + (f'<h4>저장된 예측으로 본 것</h4><ul>{"".join(f"<li>{_e(x)}</li>" for x in seen)}</ul>' if seen else "")
+            + "</div>")
     return card(f"{'전파 판단' if spread else '채택 판단'} · {_e(view['title'])}",
                 f'<div class="o-split">{left}<div class="o-fig">{chart}</div></div>{table}'
                 f'<div class="o-split2"><div class="o-prose"><h4>채택하면 일어나는 일</h4>{after}</div>'
@@ -1089,8 +1204,10 @@ def z_timeline(state: dict[str, Any]) -> str:
     end = queue_end(state)
     svg = oc.lanes(rows, now, t0, t1, label_w=200, pitch=30, bar=18, ticks="6h",
                    empty_from=end if end and end < t1 else None, label="대기열 시간표")
+    compare = any("o-cmp" in str(b.get("cls")) for r in rows for b in r["blocks"])
     right = legend([("o-k-search", "탐색"), ("o-k-confirm", "확정"), ("o-k-cv", "교차검증"), ("o-k-spread", "설정 전파"),
-                    ("o-k-abl", "신호 빼기"), ("o-k-dash", "체크한 제안 (미리 보기)"), ("o-k-now", "지금")])
+                    ("o-k-abl", "신호 빼기")] + ([("o-k-cmp", "미래값 비교")] if compare else [])
+                   + [("o-k-dash", "체크한 제안 (미리 보기)"), ("o-k-now", "지금")])
     return card(f'대기열 시간표 <span class="o-cnt">{t0:%m-%d %H}시 ~ {t1 - timedelta(minutes=1):%m-%d}</span>', svg,
                 sub="끝난 것, 지금 도는 것, 기다리는 것, 체크한 제안이 들어갈 자리(점선)를 한 시간 축에 · 넣으면 실선으로 바뀜",
                 right=right)
@@ -1121,12 +1238,27 @@ def _short_title(q: dict[str, Any], state: dict[str, Any]) -> str:
 
 
 def _group_key(item: dict[str, Any]) -> tuple[Any, ...]:
-    """Queue items that read as one line: the requests of one study and kind, 설정 전파 per target."""
+    """Queue items that read as one line: the requests of one study and kind, 설정 전파 per target, 미래값 비교 per
+    target and setting."""
 
-    from ..hpo import spread_parts
+    from ..hpo import fcx_parts, spread_parts
 
+    fcx = fcx_parts(item.get("name"))
+    if fcx:
+        return ("fcx", fcx["target"], fcx["tag"])
     parts = spread_parts(item.get("name")) if item.get("kind") == "전파 확인" else None
     return (item.get("kind"), parts["name"] if parts else item.get("study"))
+
+
+def _group_title(group: list[dict[str, Any]], state: dict[str, Any]) -> str:
+    from ..hpo import fcx_parts
+
+    first = group[0]
+    fcx = fcx_parts(first.get("name"))
+    if fcx and len(group) > 1:
+        ways = dict.fromkeys(FCX_WORDS[(fcx_parts(i.get("name")) or fcx)["variant"]] for i in group)
+        return f"{board.short_target(fcx['target'])} 미래값 비교 ({' · '.join(ways)}) · {len(group)}건"
+    return item_title(first, state) + (f" · {len(group)}건" if len(group) > 1 else "")
 
 
 def z_launch_props(state: dict[str, Any], live: bool) -> str:
@@ -1272,7 +1404,7 @@ def z_queue(state: dict[str, Any], live: bool) -> str:
                    "왼쪽 제안을 넣으면 이어서 돕니다.</div>")
     groups: list[list[dict[str, Any]]] = []
     for i in queued:
-        if groups and _group_key(groups[-1][0]) == _group_key(i) and i.get("study"):
+        if groups and _group_key(groups[-1][0]) == _group_key(i) and (i.get("study") or _group_key(i)[0] == "fcx"):
             groups[-1].append(i)
         else:
             groups.append([i])
@@ -1280,7 +1412,7 @@ def z_queue(state: dict[str, Any], live: bool) -> str:
     for place, g in enumerate(groups):
         first, last = g[0], g[-1]
         start, end_ = board._t(first.get("start_at")), board._t(last.get("end_at"))
-        title = item_title(first, state) + (f" · {len(g)}건" if len(g) > 1 else "")
+        title = _group_title(g, state)
         ids = ",".join(i["id"] for i in g)
         held = max((held_seconds(by_id.get(i["id"]) or {}) for i in g), default=0)
         when = (f"{_hm(start, now)} 시작" if start else "앞 작업 뒤 시작") + (
@@ -1381,10 +1513,21 @@ def _study_detail(v: dict[str, Any]) -> str:
                      f'<th class="num">값 ({_e(unit)})</th><th class="num">기록 대비</th><th>설정</th></tr>{rows}</table>')
     folds = (v.get("cv") or {}).get("folds") or []
     if folds:
-        rows = "".join(f'<tr><td>{_e(f["fold"])}</td><td class="num">{_num(f["current"])}</td><td class="num">{_num(f["best"])}</td>'
-                       f'<td class="num">{_pct(f["change_pct"])}</td></tr>' for f in folds)
+        from ..pairs import largest_gap, run_number
+
+        per_run = (v.get("runs") or {}).get("folds") or {}
+        rows = []
+        for f in folds:
+            gap = largest_gap(per_run.get(f["fold"]))
+            run = (f'<td>{_e(run_number(gap["run"]))} · {_num(gap["cur"])} → {_num(gap["best"])} '
+                   f'<span class="o-sub">· 차이의 {gap["weight"] * 100:.0f}%</span></td><td class="num">{_pct(gap["without"])}</td>'
+                   if gap else '<td class="o-sub">-</td><td class="num">-</td>')
+            rows.append(f'<tr><td>{_e(f["fold"])}</td><td class="num">{_num(f["current"])}</td><td class="num">{_num(f["best"])}</td>'
+                        f'<td class="num">{_pct(f["change_pct"])}</td>{run}</tr>')
         parts.append(f'<h4>교차검증 · {_e(v["cv"].get("verdict"))}</h4><table class="o-tab"><tr><th>묶음</th>'
-                     f'<th class="num">지금</th><th class="num">새 설정</th><th class="num">변화</th></tr>{rows}</table>')
+                     f'<th class="num">지금</th><th class="num">새 설정</th><th class="num">변화</th>'
+                     f'<th>가장 크게 갈린 run (지금 → 새, {_e(unit or "단위 미확인")})</th><th class="num">그 run 빼면</th></tr>'
+                     f'{"".join(rows)}</table>')
     p1 = v.get("ablation") or {}
     if p1.get("groups"):
         rows = "".join(f'<tr><td>{_e(g["name"])}</td><td class="num">{_e(g.get("removed") or "-")}</td>'
@@ -1455,12 +1598,15 @@ def z_records(state: dict[str, Any]) -> str:
 
     now = state["now"]
     days = board.daily_hours(state["requests"], now, days=14)
-    total = sum(d["search"] + d["confirm"] + d["cv"] + d["spread"] + d["ablation"] + d["other"] for d in days)
+    total = sum(d["search"] + d["confirm"] + d["cv"] + d["spread"] + d["ablation"] + d["compare"] + d["other"]
+                for d in days)
     chart = card(f'날짜별 GPU 사용 시간 <span class="o-cnt">지난 14일 {total:.0f}시간 / {14 * 24}시간 ({total / (14 * 24) * 100:.0f}%)</span>',
                  f'<div class="o-fig">{oc.daily_stack(days, width=1128, height=190)}</div>',
                  sub="요청이 실행된 시간 (GPU 묶음 하나 기준, 24시간이 꽉 찬 날)",
                  right=legend([("o-k-search", "탐색"), ("o-k-confirm", "확정"), ("o-k-cv", "교차검증"),
-                               ("o-k-spread", "설정 전파"), ("o-k-abl", "신호 빼기"), ("o-k-none", "그 밖")]))
+                               ("o-k-spread", "설정 전파"), ("o-k-abl", "신호 빼기")]
+                              + ([("o-k-cmp", "미래값 비교")] if any(d["compare"] for d in days) else [])
+                              + [("o-k-none", "그 밖")]))
     reqs = sorted(state["requests"], key=lambda q: str(q.get("created") or ""), reverse=True)[:RECORD_LIMIT]
     rows = []
     for q in reqs:
@@ -1500,7 +1646,8 @@ def zones(state: dict[str, Any], *, live: bool) -> dict[str, str]:
     out = {
         "top-pill": running_pill(state),
         "progress-gantt": z_gantt(state), "progress-pairs": z_pairs(state), "progress-forecast": z_forecast(state),
-        "progress-cv": z_cv(state), "progress-p1": z_p1(state), "progress-multiples": z_multiples(state),
+        "progress-cv": z_cv(state), "progress-p1": z_p1(state), "progress-fcx": z_fcx(state),
+        "progress-multiples": z_multiples(state),
         "decide-props": proposal_rows(report, state, live) if report else "",
         "decide-acts": proposal_actions(report, state) if report and live else "",
         "decide-chip": report_chip(state, report) if report else "",
@@ -1567,9 +1714,12 @@ h3.o-h{font-size:15px;margin:0;display:flex;align-items:center;gap:8px;flex-wrap
 .o-lg{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--text2);align-items:center}
 .o-lg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .o-k-search{background:var(--s1)} .o-k-confirm{background:var(--s2)} .o-k-cv{background:var(--s3)} .o-k-ref{background:var(--s4)}
-.o-k-spread{background:var(--s5)} .o-k-abl{background:var(--s6)}
+.o-k-spread{background:var(--s5)} .o-k-abl{background:var(--s6)} .o-k-cmp{background:var(--s7)}
+.o-lg i.o-k-searchl{background:color-mix(in srgb,var(--s1) 42%,transparent)}
+.o-lg i.o-k-ghost{border:1.5px dashed var(--s1);background:transparent}
 .o-lg i.o-k-need{background:color-mix(in srgb,var(--s1) 22%,transparent);border:1.2px solid var(--s1)}
 .o-lg i.o-k-drop{background:color-mix(in srgb,var(--good) 22%,transparent);border:1.2px solid var(--good)}
+.o-lg i.o-k-worse{background:color-mix(in srgb,var(--warning) 22%,transparent);border:1.2px solid var(--warning)}
 .o-k-good{background:var(--good)} .o-k-warn{background:var(--warning)} .o-k-none{background:var(--muted)}
 .o-lg i.o-k-text{display:none} .o-lg i.o-k-dash{border:1.5px dashed var(--muted);background:transparent} .o-lg i.o-k-cell{border:1.2px solid var(--axis);background:transparent}
 .o-lg i.o-k-cell.o-k-dash{border-style:dashed} .o-lg i.o-k-now{width:2px;height:12px;background:var(--text)} .o-lg i.o-k-dot{border-radius:50%}
@@ -1682,8 +1832,10 @@ i.o-dot.good{background:var(--good)} i.o-dot.warn{background:var(--warning)} i.o
 .ops-chart .o-halo{paint-order:stroke;stroke:var(--surface);stroke-width:4px;stroke-linejoin:round}
 .ops-chart .o-grid{stroke:var(--grid)} .ops-chart .o-axis{stroke:var(--axis)} .ops-chart .o-ref100{stroke:var(--axis);stroke-width:1.3}
 .ops-chart .o-search{fill:var(--s1)} .ops-chart .o-confirm{fill:var(--s2)} .ops-chart .o-cv{fill:var(--s3)}
+.ops-chart .o-searchl{fill:color-mix(in srgb,var(--s1) 42%,transparent)}
 .ops-chart .o-ref{fill:var(--s4)} .ops-chart .o-other{fill:var(--muted)} .ops-chart .o-past{opacity:.55}
-.ops-chart .o-spread{fill:var(--s5)} .ops-chart .o-abl{fill:var(--s6)}
+.ops-chart .o-spread{fill:var(--s5)} .ops-chart .o-abl{fill:var(--s6)} .ops-chart .o-cmp{fill:var(--s7)}
+.ops-chart .o-worse{fill:color-mix(in srgb,var(--warning) 22%,transparent);stroke:var(--warning);stroke-width:1.2}
 .ops-chart .o-need{fill:color-mix(in srgb,var(--s1) 22%,transparent);stroke:var(--s1);stroke-width:1.2}
 .ops-chart .o-drop{fill:color-mix(in srgb,var(--good) 22%,transparent);stroke:var(--good);stroke-width:1.2}
 .ops-chart .o-plan{stroke-width:1.2;stroke-dasharray:3 2}
@@ -1694,6 +1846,7 @@ i.o-dot.good{background:var(--good)} i.o-dot.warn{background:var(--warning)} i.o
 .ops-chart .o-other-o{fill:color-mix(in srgb,var(--muted) 16%,transparent);stroke:var(--muted)}
 .ops-chart .o-spread-o{fill:color-mix(in srgb,var(--s5) 16%,transparent);stroke:var(--s5)}
 .ops-chart .o-abl-o{fill:color-mix(in srgb,var(--s6) 16%,transparent);stroke:var(--s6)}
+.ops-chart .o-cmp-o{fill:color-mix(in srgb,var(--s7) 16%,transparent);stroke:var(--s7)}
 .ops-chart .o-ghost{fill:none;stroke-dasharray:4 3}
 .ops-chart .o-faded{opacity:.35} .ops-chart .o-now{stroke:var(--text);stroke-width:1.5} .ops-chart .o-warnfill{fill:var(--warning)}
 .ops-chart .o-curve{fill:none;stroke:var(--s1);stroke-width:1.6} .ops-chart .o-dot2{fill:var(--s2);stroke:var(--surface);stroke-width:1.2}
@@ -1742,13 +1895,15 @@ function refresh(){if(BUSY){AGAIN=true;return;}BUSY=true;
 refresh();setInterval(refresh,10000);
 // ---- proposals: one check state per proposal across both screens, the schedule preview and the button sum
 function props(){const out={};document.querySelectorAll('input[data-prop]').forEach(i=>{const k=i.dataset.prop;if(k in out)return;
-  out[k]={on:(k in CHECK)?CHECK[k]:i.checked,rep:i.dataset.report,req:+i.dataset.requests||0,min:i.dataset.minutes===''?null:+i.dataset.minutes};});return out;}
+  let sh={};try{sh=i.dataset.shared?JSON.parse(i.dataset.shared):{};}catch(e){sh={};}
+  out[k]={on:(k in CHECK)?CHECK[k]:i.checked,rep:i.dataset.report,req:+i.dataset.requests||0,min:i.dataset.minutes===''?null:+i.dataset.minutes,sh:sh};});return out;}
 function checks(){const s=props();
   document.querySelectorAll('input[data-prop]').forEach(i=>{const v=s[i.dataset.prop];i.checked=v.on;
     const box=i.closest('.o-prop');if(box)box.classList.toggle('on',v.on);});
   document.querySelectorAll('svg [data-prop]').forEach(g=>{const v=s[g.dataset.prop];g.style.display=v&&v.on?'':'none';});
-  document.querySelectorAll('[data-sum]').forEach(el=>{let n=0,req=0,min=0,unk=false;
-    Object.values(s).forEach(v=>{if(v.rep===el.dataset.sum&&v.on){n++;req+=v.req;if(v.min==null)unk=true;else min+=v.min;}});
+  document.querySelectorAll('[data-sum]').forEach(el=>{let n=0,req=0,min=0,unk=false;const seen={};
+    Object.values(s).forEach(v=>{if(v.rep===el.dataset.sum&&v.on){n++;req+=v.req;if(v.min==null)unk=true;else min+=v.min;
+      Object.entries(v.sh).forEach(([k,m])=>{if(seen[k]){req--;if(m!=null)min-=m;}seen[k]=1;});}});
     el.textContent=n?n+'건 · 요청 '+req+'건 · '+(unk?'시간 일부 모름':hours(min)):'체크한 제안 없음';
     const b=el.closest('button');if(b)b.disabled=!n;});}
 document.addEventListener('change',ev=>{const i=ev.target.closest&&ev.target.closest('input[data-prop]');if(!i)return;

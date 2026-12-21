@@ -62,6 +62,8 @@ class Lab:
         self._hpo_page: tuple[float, str] | None = None
         self._ops_lock = threading.Lock()
         self._ops: tuple[float, dict[str, Any]] | None = None
+        self._pairs_signature: float | None = None
+        self._pairs_busy = False
 
     # -- report ---------------------------------------------------------------------------------------------
     def signature(self) -> float:
@@ -94,11 +96,40 @@ class Lab:
     def watch(self) -> None:
         while True:
             try:
-                if self._signature is None or self.signature() != self._signature:
+                signature = self.signature()
+                if self._signature is None or signature != self._signature:
                     self.rebuild()
+                self.refresh_pairs(signature)
             except OSError as exc:  # a file vanishing mid-scan must not stop the watcher
                 print(f"보고서 확인 건너뜀: {exc}", flush=True)
             time.sleep(REBUILD_CHECK_SECONDS)
+
+    def refresh_pairs(self, signature: float, *, wait: bool = False) -> None:
+        """Keep the 0.5 s pair measurements (``work/hpo/pairs.json``, :mod:`ald_lab.pairs`) current: once at start
+        and after each experiment that ends, in the background; units whose prediction files did not change are
+        reused. When the other server is refreshing (lock) this one tries again on the next check."""
+
+        if signature == self._pairs_signature or self._pairs_busy:
+            return
+        self._pairs_busy = True
+
+        def run() -> None:
+            from .pairs import refresh
+
+            try:
+                if refresh(self.paths) is not None:
+                    self._pairs_signature = signature
+                    self._ops = None  # the next screen read shows the new numbers
+            except Exception as exc:  # noqa: BLE001  (the screens fall back to the estimate)
+                self._pairs_signature = signature  # not again until another experiment ends
+                print(f"0.5초 조합 계산 건너뜀: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            finally:
+                self._pairs_busy = False
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        if wait:
+            thread.join()
 
     # -- result summaries (work/reports/*.txt, read-only) ----------------------------------------------------
     def report_list(self) -> dict[str, Any]:
@@ -532,6 +563,55 @@ class Lab:
                                       estimate_minutes=round(float(fit) * rounds, 2))
         return {"ids": [r["id"] for r in records], "studies": [d["name"] for d in docs], "skipped": skipped}
 
+    def fcx_queue(self, items: list[dict[str, Any]], gpus: str, *, hold: float = 0) -> dict[str, Any]:
+        """Queue forecast comparison runs (2단계 P3, 3단계 N2; ``items`` from :func:`board.proposal_state`: per target
+        the setting, its study or the forecast study it is seen from, and the run names still to queue): the study's
+        adopted setting (``best``) or the target's record setting (``cur``). A run already waiting is skipped, so the
+        1 s reference two proposals share is queued once."""
+
+        from . import hpo
+
+        files = {p.stem: p for p in hpo.study_files()}
+        active = self.active_names()
+        ledger = self.ledger()
+        docs, fits, skipped = [], [], []
+        for item in items:
+            target, tag = str(item["target"]), str(item["tag"])
+            wanted: dict[int | None, list[str]] = {}
+            for name in item.get("names") or []:
+                parts = hpo.fcx_parts(name)
+                if parts and parts["target"] == target and parts["tag"] == tag and name not in active:
+                    wanted.setdefault(parts["fold"], []).append(parts["variant"])
+            if not wanted:
+                skipped.append(f"{board.short_target(target)}: 이미 대기열에 있습니다")
+                continue
+            try:
+                if item.get("study"):
+                    spec = hpo.load_study(files[str(item["study"])])
+                else:  # no study of its own: its record setting, the data conditions of its record run
+                    spec = hpo.spread_spec(hpo.load_study(files[str(item.get("source"))]), target)
+                built = []
+                for fold, variants in wanted.items():
+                    built += _planned(hpo.fcx_docs(spec, self.paths, variants=variants, use_best=tag == "best",
+                                                   folds=[fold] if fold else None, ledger=ledger))
+                row = hpo.record_run(spec, self.paths, ledger=ledger) or {}
+            except (KeyError, ValueError) as exc:  # StudyError, LaunchError: this target only
+                skipped.append(_named(board.short_target(target), exc))
+                continue
+            docs += built
+            fits += [row.get("fit_minutes")] * len(built)
+        if not docs:
+            raise launch.LaunchError("넣을 미래값 비교가 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
+        records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=False, data_root=self.paths.data_root,
+                                     source="dashboard", hold_seconds=hold)
+        for record, doc, fit in zip(records, docs, fits):  # the seeds train side by side
+            if fit is not None and math.isfinite(float(fit)):
+                factor = hpo.FCX_TIME.get(str((doc.get("fcx") or {}).get("variant")), 1.0)
+                rounds = -(-len(doc["seeds"]) // hpo._workers(gpus))
+                launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
+                                      estimate_minutes=round(float(fit) * factor * rounds, 2))
+        return {"ids": [r["id"] for r in records], "names": [d["name"] for d in docs], "skipped": skipped}
+
     def hpo_cvcheck(self, form: dict[str, Any]) -> dict[str, Any]:
         """Queue the cross-validation check of one finished study: the current and the best setting on 5 folds."""
 
@@ -723,6 +803,9 @@ class Lab:
                     new, skipped = out["ids"], skipped + out["skipped"]
                 elif kind == "ablation":
                     out = self.ablation_queue(state["names"], gpus, hold=hold)
+                    new, skipped = out["ids"], skipped + out["skipped"]
+                elif kind == "fcx":
+                    out = self.fcx_queue(state["items"], gpus, hold=hold)
                     new, skipped = out["ids"], skipped + out["skipped"]
                 elif kind == "studies":
                     new = [r["id"] for r in launch.submit_studies(

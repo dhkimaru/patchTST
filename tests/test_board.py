@@ -116,6 +116,53 @@ def test_spread_and_p1_wait_for_each_studys_decision(monkeypatch):
     assert board.ROLES[hpo.request_label({"name": "nh3_p1"})[0]] == "ablation"
 
 
+def test_forecast_comparisons_take_the_setting_in_use(monkeypatch):
+    """P3 · N2 per target: the adopted setting, the current one when held, without a confirmed gain or without a
+    study (seen from another forecast study); a running study or an undecided gain waits. Queued, running or
+    finished runs are not offered again; times follow the record's training and the slower 0.5 s runs."""
+
+    monkeypatch.setenv("GPUS", "0,1,2,3")
+    forecast = {"task": "forecast", "base": "g1_forecast_params", "record": {"mean": 1.0, "fit_minutes": 40.0}}
+    gain = {"top": {"mean": 0.8, "label": "r1", "seeds": 3, "settings": 5}}
+    rows = [_row("fa", target="APCValveMon", **forecast, **gain), _row("fv", target="VG11", **forecast, **gain),
+            _row("fl", target="MFCMon_L.POS", **forecast, **gain), _row("ft", target="TempAct_C", **forecast),
+            _row("fp", target="MFCMon_P.POS", **forecast, state="running", finished=10)]
+    views = board.study_views(rows, [], {})
+    requests = [{"id": "q1", "name": "fcx_TempAct_C_cur_1s", "status": "done", "created": "2026-12-22T01:00:00"},
+                {"id": "q2", "name": "fcx_TempAct_C_cur_05", "status": "running", "created": "2026-12-22T01:00:00"}]
+    log = [{"kind": "adopt", "target": "fa"}, {"kind": "hold", "target": "fv"}]
+    ctx = board.proposal_context(views, requests, log)
+    assert [board.fcx_setting(t, ctx) for t in ("APCValveMon", "VG11", "MFCMon_L.POS", "TempAct_C", "MFCMon_P.POS",
+                                                "TempAct_U")] == [
+        ("best", "fa"), ("cur", "fv"), (None, "fl"), ("cur", "ft"), (None, "fp"), ("cur", None)]
+    action = {"kind": "fcx", "variants": ["05", "05cyc"],
+              "targets": ["APCValveMon", "VG11", "MFCMon_L.POS", "TempAct_C", "MFCMon_P.POS", "TempAct_U"]}
+    state = board.proposal_state({"action": action}, ctx)
+    assert state["ok"] and [i["target"] for i in state["items"]] == ["APCValveMon", "VG11", "TempAct_C", "TempAct_U"]
+    items = {i["target"]: i for i in state["items"]}
+    assert items["APCValveMon"]["names"] == ["fcx_APCValveMon_best_1s", "fcx_APCValveMon_best_05",
+                                             "fcx_APCValveMon_best_05cyc"]
+    assert items["TempAct_C"]["names"] == ["fcx_TempAct_C_cur_05cyc"]  # 1s done, 05 running
+    assert items["TempAct_U"]["study"] is None and items["TempAct_U"]["source"] == "fa"
+    assert state["requests"] == 10 and state["minutes"] == pytest.approx(40.0 * (1 + 1.5 + 1.2) * 3 + 40.0 * 1.2)
+    assert "결정을 기다리는 탐색" in state["note"]
+    folds = board.proposal_state({"action": {**action, "targets": ["VG11"], "folds": [1, 2]}}, ctx)
+    assert folds["names"][:3] == ["fcx_VG11_cur_cv1_1s", "fcx_VG11_cur_cv1_05", "fcx_VG11_cur_cv1_05cyc"]
+    none = board.proposal_state({"action": {**action, "targets": ["MFCMon_L.POS", "MFCMon_P.POS"]}}, ctx)
+    assert not none["ok"] and none["status"] == "결정 기다림 2개"
+    assert board.ROLES[hpo.request_label({"name": "fcx_VG11_cur_plan"})[0]] == "compare"
+    rows = board.fcx_rows(None, requests + [{"id": "q3", "name": "fcx_TempAct_C_cur_plan", "status": "failed"}])
+    assert rows[0]["title"] == "온도 C" and {k: c["state"] for k, c in rows[0]["cells"].items()} == {
+        "05": "run", "05cyc": "none", "plan": "fail"}
+    lines = board.schedule(views, [{**q, "started": "2026-12-22T01:00:00"} for q in requests], [],
+                           datetime(2026, 12, 22, 2, 0))
+    assert lines[-1]["title"] == "미래값 비교 (P3 · N2)" and lines[-1]["note"] == "진행 중 · 1 / 2 끝남"
+    assert {s["role"] for s in lines[-1]["spans"]} == {"compare"}
+    days = board.daily_hours([{**requests[0], "started": "2026-12-22T00:00:00", "finished": "2026-12-22T01:30:00"}],
+                             datetime(2026, 12, 22, 2, 0), days=1)
+    assert days[0]["compare"] == pytest.approx(1.5)
+
+
 def test_spread_targets_read_like_studies():
     folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9 if i < 5 else 1.1, "change_pct": -10.0 if i < 5 else 10.0}
              for i in range(1, 6)]
@@ -300,3 +347,23 @@ def test_older_searches_and_their_verdicts():
     assert board.outcome({**done, "record": {"mean": 1.0, "sd_pct": 27.0}, "best": 0.925})["text"] == "판단 불가 · 편차 27%"
     assert board.outcome({**done, "record": {"mean": 1.0, "sd_pct": 1.0}, "best": 0.97})["text"] == "개선 작음 -3.0%"
     assert board.outcome({**done, "record": {"mean": 1.0, "sd_pct": 1.0}, "best": 0.8})["text"] == "탐색 최고 -20.0% (확정 전)"
+
+
+def test_report_files_read_without_problems():
+    """The experiment-end reports kept in the repository (private copy only) read without problems: every proposal
+    names a way the queue knows, ids are unique, and a study the opinions name has the form of a study name."""
+
+    files = sorted(board.REPORTS_DIR.glob("*.yaml")) if board.REPORTS_DIR.is_dir() else []
+    if not files:
+        pytest.skip("no report files in this copy")
+    for path in files:
+        report = board.load_report(path)
+        assert not report["problems"], (path.name, report["problems"])
+        assert report["id"] == path.stem and report["date"] and report["sections"], path.name
+        ids = [p["id"] for p in report["proposals"]]
+        assert len(ids) == len(set(ids)), path.name
+        assert all(p["action"].get("kind") in board.ACTIONS for p in report["proposals"] if p["action"]), path.name
+        assert all(name.startswith("x") for name in report["opinions"]), path.name
+        lines = [*(x for sec in report["sections"] for x in (*sec["text"], *sec["bullets"])),
+                 *(x for items in report["opinions"].values() for x in items)]
+        assert all(isinstance(x, str) for x in lines), (path.name, [x for x in lines if not isinstance(x, str)])
