@@ -338,7 +338,9 @@ def _summary(data: ReportData) -> str:
                    '<p class="note">가로축은 실험 시작일, 세로축은 기준선 대비 상대 오차입니다. 날짜마다 그날까지의 PatchTST 최고 기록'
                    "(같은 설정의 seed 평균) MAE를 기준선(미래값 예측: 현재값 유지, 가상 센서: 레시피 평균) MAE로 나눠 100을 곱하고, "
                    "대상별 값을 기하평균했습니다. 100이면 기준선과 같고, 낮을수록 좋습니다. 기록은 기본 실험으로만 갱신하고, 다른 분할 · 구간 · 예측 거리로 돈 부가 실험만 한 날은 "
-                   "빈 점과 점선으로 이어 기록이 그대로임을 표시합니다(점에 마우스를 올리면 그날 부가 실험 수).</p>" + trend)
+                   "빈 점과 점선으로 이어 기록이 그대로임을 표시합니다(점에 마우스를 올리면 그날 부가 실험 수).</p>" + trend
+                   + '<p class="note">극한 탐색에서 찾은 설정은 채택 판단을 거쳐 4단계 조합에서 기록에 들어갑니다. '
+                   '그 전까지의 개선은 <a href="#ops-progress">진행 현황</a>의 그래프에서 봅니다.</p>')
     roadmap = overview.roadmap_figure()
     if roadmap:
         out.append("<h3>실험 로드맵 - 실험별 결과와 다음 실험의 연결 (README와 함께 갱신)</h3>"
@@ -3136,7 +3138,8 @@ function pickSearch(row){const box=row.closest('.lab-xbox');if(!box)return;
   box.querySelectorAll('.lab-xpanel').forEach(p=>{p.hidden=p.dataset.x!==row.dataset.xsel;});}
 document.addEventListener('click',ev=>{const row=ev.target.closest&&ev.target.closest('tr[data-xsel]');if(row)pickSearch(row);});
 document.addEventListener('keydown',ev=>{const row=ev.target.closest&&ev.target.closest('tr[data-xsel]');if(row&&ev.key==='Enter')pickSearch(row);});
-window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(document.getElementById(id)){show(id);window.scrollTo(0,0);}});
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(!document.getElementById(id))return;const inner=show(id);
+  if(inner){if(inner.tagName==='DETAILS')inner.open=true;inner.scrollIntoView({block:'start'});}else window.scrollTo(0,0);});
 document.querySelectorAll('a[href^="#"]').forEach(a=>a.addEventListener('click',ev=>{const id=a.getAttribute('href').slice(1);
   const el=document.getElementById(id);if(el&&el.tagName==='SECTION'){ev.preventDefault();history.replaceState(null,'','#'+id);show(id);window.scrollTo(0,0);}
   else if(el&&el.tagName==='DETAILS'){ev.preventDefault();el.open=true;el.scrollIntoView({block:'start'});}}));
@@ -3161,6 +3164,7 @@ SHELL_CSS = """
 .side .item.ops{align-items:center;padding:7px 12px}
 .side .item.ops span small{display:block;font-size:11px;font-weight:400;opacity:.6;line-height:1.3}
 .side .item.ops.on svg{stroke:#8fbcf2}
+.side .navsep{height:1px;margin:5px 20px;background:var(--side-line)}
 .side .badge{margin-left:auto;font-size:11px;font-weight:600;padding:0 7px;border-radius:999px;background:rgba(255,255,255,.1);
   color:var(--side-text);line-height:18px} .side .badge.hot{background:rgba(250,178,25,.28);color:#fff}
 .side .badge[hidden]{display:none}
@@ -3226,18 +3230,22 @@ def _icon(name: str, cls: str = "") -> str:
 
 
 def _sidebar(tabs: list[tuple[str, str]], badges: dict[str, dict[str, Any]] | None = None) -> str:
-    """The left navigation: 실험 운영 (one button per screen, with a hint and a badge for what waits) above 보고서
-    (읽기) (one button per single-tab group, a folding group otherwise; tabs not present are left out). Every button
-    carries where it sits (``data-crumb``) for the top bar."""
+    """The left navigation: 실험 운영 (one button per screen, with what is on it and a badge for what waits; a thin
+    line between 현황 · 할 일 · 기록, :data:`ops.SCREEN_GROUPS`) above 보고서 (읽기) (one button per single-tab group,
+    a folding group otherwise; tabs not present are left out). Every button carries where it sits (``data-crumb``)
+    for the top bar."""
 
     names = dict(tabs)
     badges = badges or {}
     out = ['<div class="brand"><b>ALD Lab</b><span>PEALD SiN 공정 trace · PatchTST</span></div>',
            '<div class="navlabel"><i></i>실험 운영</div>']
     hints = {key: hint for key, _, hint in ops.SCREENS}
+    starts = {group[0] for group in ops.SCREEN_GROUPS[1:]}
     for key in OPS_NAV:
         if key not in names:
             continue
+        if key in starts:
+            out.append('<div class="navsep" aria-hidden="true"></div>')
         badge = ""
         if key in OPS_BADGES:
             b = badges.get(OPS_BADGES[key]) or {}

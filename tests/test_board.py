@@ -134,6 +134,9 @@ def test_spread_targets_read_like_studies():
     grid = board.cv_grid(views, [], out)  # studies first (this one is ready for its own check), then unfinished targets
     assert [(r["title"], r["spread"]) for r in grid] == [("온도 C 1초", False), ("온도 L 전파", True), ("온도 U 전파", True)]
     assert grid[1]["cells"][0]["state"] == "run" and grid[2]["adopt"] and grid[2]["done"]
+    decided = board.cv_grid(views, [], board.spread_views(spreads, views, {"tc_sp_TempAct_U": {"kind": "adopt"}}))
+    row = next(r for r in decided if r["name"] == "tc_sp_TempAct_U")  # the advice turns into the decision made
+    assert row["verdict"] == "채택" and row["detail"].startswith("채택함 · 채택 권장") and row["decision"] == "adopt"
 
 
 def test_p1_groups_cover_every_column_and_skip_what_is_already_out():
@@ -160,6 +163,8 @@ def test_outcomes_follow_the_evidence():
     folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9, "change_pct": -10.0 if i < 5 else 2.0} for i in range(1, 6)]
     assert board.outcome(_row("a", top={"mean": 0.7}, cv={"folds": folds}))["text"] == "교차검증 4/5 · 채택 권장"
     assert board.outcome(_row("a", top={"mean": 0.7}), decision={"kind": "adopt"})["text"] == "채택 -30.0%"
+    adopted = board.outcome(_row("a", top={"mean": 0.7}, cv={"folds": folds}), decision={"kind": "adopt"})
+    assert (adopted["text"], adopted["short"]) == ("채택 · 교차검증 -7.6%", "채택 -7.6%")  # the number it was adopted on
     again = _row("a", top={"mean": 0.7}, followups=[{"kind": "교차검증 확인", "status": "queued"}])
     assert board.outcome(again, decision={"kind": "recheck"})["text"] == "다시 확인 대기"
     auto = _row("a", record=record, top=None, auto={"gain_pct": 4.0, "need_pct": 6.0, "queued": False})
@@ -258,6 +263,29 @@ def test_charts_merge_touching_blocks_and_keep_top_labels_apart():
     assert "지금 12-20 00:40 · 01:40부터 대기열 비어 있음" in svg  # close together: one label, not two on top of each other
     svg = oc.lanes([row], now, now - timedelta(days=6), now + timedelta(days=2), empty_from=now + timedelta(hours=25))
     assert "12-21 01:40부터 대기열 비어 있음" in svg  # another day: the date too, not a bare time read as today
+
+
+def test_notes_stay_off_the_row_labels_and_one_average_per_check():
+    """A row's note goes after its blocks, into a gap between them, or is cut with the full text as a tooltip; it
+    never runs over the row labels at the left (12-21). The fold chart shows one average, the one the verdict uses."""
+
+    from ald_lab.report import opscharts as oc
+
+    assert oc.note_spot([(200, 300), (800, 900)], [300], [800], 200, 174, 1120) == (306, "start", 488)  # next to the result
+    assert oc.note_spot([(200, 300), (700, 1100)], [], [], 200, 174, 1120) == (306, "start", 388)  # a gap, not left of 200
+    assert oc.note_spot([(200, 900)], [], [], 400, 174, 1120) == (906, "start", 214)  # the widest place, cut to fit
+    assert oc.note_spot([(180, 1100)], [], [], 300, 174, 1120)[:2] == (180, "start")  # no room: over its own bars
+    assert oc.fit_text("abc", 11.5, 100) == "abc" and oc.fit_text("가나다", 11.5, 5) == ""
+    cut = oc.fit_text("교차검증 4/5 · 채택 권장", 11.5, 60)
+    assert cut.endswith("…") and oc.text_width(cut, 11.5) <= 60
+    now = datetime(2026, 12, 20, 0, 40)
+    t0, t1 = now - timedelta(days=6), now + timedelta(days=1)
+    row = {"label": "a", "note": "긴 판단 문구 " * 30, "blocks": [{"start": t0, "end": t1, "cls": "o-search", "state": "done"}]}
+    svg = oc.lanes([row], now, t0, t1)
+    assert f"<title>{row['note']}</title>" in svg and "…</text>" in svg
+    folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9, "change_pct": -10.0 if i < 5 else 2.0} for i in range(1, 6)]
+    chart = oc.fold_dumbbell(folds, "℃")
+    assert "묶음별 변화의 평균 (판정 기준)" in chart and "-7.6%" in chart and "MAE 평균" not in chart
 
 
 def test_older_searches_and_their_verdicts():

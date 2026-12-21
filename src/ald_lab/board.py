@@ -328,10 +328,13 @@ def cv_summary(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def outcome(row: dict[str, Any], *, decision: dict[str, Any] | None = None, replaced_by: str | None = None) -> dict[str, Any]:
-    """One label per study for the charts: ``cls`` (good · warn · none · run · wait · new · dim · bad) and ``text``.
+    """One label per study for the charts: ``cls`` (good · warn · none · run · wait · new · dim · bad), ``text``
+    and, where ``text`` is long, ``short`` for narrow places (the small multiples).
 
     The order of evidence: a decision made on the page, then cross-validation, then the top-5 confirmation (seed
-    mean), then the automatic confirmation decision (the best trial against the record and its seed spread)."""
+    mean), then the automatic confirmation decision (the best trial against the record and its seed spread). An
+    adopted study shows the cross-validation mean, the number it was adopted on (the validation-run confirmation
+    only when there is no check)."""
 
     if "target" not in row:
         return {"cls": "bad", "text": "설정 파일 오류", "change": None}
@@ -340,10 +343,14 @@ def outcome(row: dict[str, Any], *, decision: dict[str, Any] | None = None, repl
     state = row.get("state")
     if replaced_by:
         return {"cls": "dim", "text": "다시 탐색으로 바뀜", "change": change}
+    cv = cv_summary(row)
     if decision and decision.get("kind") == "adopt":
+        if cv and cv["done"] >= 5:
+            return {"cls": "good", "text": f"채택 · 교차검증 {cv['mean']:+.1f}%", "short": f"채택 {cv['mean']:+.1f}%",
+                    "change": cv["mean"]}
         return {"cls": "good", "text": "채택" + (f" {change:+.1f}%" if change is not None else ""), "change": change}
     if decision and decision.get("kind") == "hold":
-        return {"cls": "none", "text": "보류 · 지금 설정 유지", "change": change}
+        return {"cls": "none", "text": "보류 · 지금 설정 유지", "short": "보류", "change": change}
     if decision and decision.get("kind") == "recheck":
         follow = [i for i in row.get("followups") or [] if i.get("kind") == "교차검증 확인"]
         if follow:
@@ -356,10 +363,10 @@ def outcome(row: dict[str, Any], *, decision: dict[str, Any] | None = None, repl
         return {"cls": "wait", "text": "대기", "change": None}
     if state == "new":
         return {"cls": "new", "text": "아직 안 넣음", "change": None}
-    cv = cv_summary(row)
     if cv and cv["done"] >= 5:
         word = "채택 권장" if cv["adopt"] else "보류 권장"
-        return {"cls": "good" if cv["adopt"] else "warn", "text": f"교차검증 {cv['wins']}/5 · {word}", "change": change}
+        return {"cls": "good" if cv["adopt"] else "warn", "text": f"교차검증 {cv['wins']}/5 · {word}",
+                "short": f"{word} · {cv['wins']}/5", "change": change}
     if change is not None:
         if change < 0:
             return {"cls": "good", "text": f"확정 {change:+.1f}%", "change": change}
@@ -414,16 +421,17 @@ def spread_outcome(view: dict[str, Any]) -> dict[str, Any]:
     cv = cv_summary(view)
     done = cv["done"] if cv else 0
     if decision == "adopt":
-        return {"cls": "good", "text": "채택 · 이 대상도 새 설정", "change": cv["mean"] if cv else None}
+        return {"cls": "good", "text": "채택 · 이 대상도 새 설정", "short": "채택", "change": cv["mean"] if cv else None}
     if decision == "hold":
-        return {"cls": "none", "text": "보류 · 지금 설정 유지", "change": cv["mean"] if cv else None}
+        return {"cls": "none", "text": "보류 · 지금 설정 유지", "short": "보류", "change": cv["mean"] if cv else None}
     if "running" in states:
         return {"cls": "run", "text": f"진행 중 · {done}/5 묶음 끝남", "change": None}
     if "queued" in states:
         return {"cls": "wait", "text": f"대기 · {done}/5 묶음 끝남", "change": None}
     if cv and done >= 5:
         word = "채택 권장" if cv["adopt"] else "보류 권장"
-        return {"cls": "good" if cv["adopt"] else "warn", "text": f"교차검증 {cv['wins']}/5 · {word}", "change": cv["mean"]}
+        return {"cls": "good" if cv["adopt"] else "warn", "text": f"교차검증 {cv['wins']}/5 · {word}",
+                "short": f"{word} · {cv['wins']}/5", "change": cv["mean"]}
     if done:
         return {"cls": "none", "text": f"{done}/5 묶음 끝남 · 멈춤", "change": None}
     return {"cls": "none", "text": "결과 없음", "change": None}
@@ -590,7 +598,8 @@ def forecast_line(views: list[dict[str, Any]], path: Path | None = None) -> dict
 def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]],
             spreads: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Per study with a cross-validation check (queued, running or done) or ready for one, then per 설정 전파 target
-    (:func:`spread_views`): the state of each fold."""
+    (:func:`spread_views`): the state of each fold and the verdict, which turns into the decision once one is made
+    (채택 · 보류; 다시 확인 while its seed 45 · 46 requests wait or run)."""
 
     from .hpo import cv_ready
 
@@ -618,10 +627,17 @@ def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]],
             else:
                 cells.append({"state": "none", "change": None})
         summary = cv_summary(v)
+        decision = (v.get("decision") or {}).get("kind")
+        busy = any(q.get("status") in ("queued", "running") for q in reqs)
         detail = ""
         if summary and summary["done"] >= 5:
-            verdict = "채택 권장" if summary["adopt"] else "보류 권장"
-            detail = f"{verdict} · 5묶음 중 {summary['wins']}묶음에서 나음 · 평균 {summary['mean']:+.1f}%"
+            advice = "채택 권장" if summary["adopt"] else "보류 권장"
+            detail = f"{advice} · 5묶음 중 {summary['wins']}묶음에서 나음 · 평균 {summary['mean']:+.1f}%"
+            verdict = {"adopt": "채택", "hold": "보류"}.get(decision or "", advice)
+            if decision == "recheck" and busy:
+                verdict = "다시 확인 중"
+            if decision in ("adopt", "hold"):
+                detail = f"{DECISIONS[decision]}함 · {detail}"
         elif any(c["state"] in ("run", "wait", "win", "lose") for c in cells):
             verdict = "진행 중" if any(c["state"] == "run" for c in cells) else (
                 f"{sum(c['state'] in ('win', 'lose') for c in cells)}/5 끝남" if any(c["state"] in ("win", "lose") for c in cells)
@@ -630,7 +646,7 @@ def cv_grid(views: list[dict[str, Any]], requests: list[dict[str, Any]],
             verdict = "안 넣음"
         out.append({"name": v["name"], "title": v.get("short") or v["title"], "cells": cells, "verdict": verdict,
                     "detail": detail, "adopt": bool(summary and summary["adopt"]), "spread": bool(v.get("spread")),
-                    "done": bool(summary and summary["done"] >= 5)})
+                    "done": bool(summary and summary["done"] >= 5), "decision": decision})
     out.sort(key=lambda r: (r["spread"], r["done"], not any(c["state"] == "run" for c in r["cells"]), r["title"]))
     return out
 

@@ -26,13 +26,14 @@ import pandas as pd
 from .. import board
 from . import opscharts as oc
 
-SCREENS = (
-    ("ops-progress", "진행 현황", "그래프로만"),
-    ("ops-decide", "결정할 일", "읽고 정하기"),
-    ("ops-launch", "실험 넣기 · 대기열", "한 화면에서"),
+SCREENS = (  # (section id, name, what is on it); the sidebar puts a thin line between 현황 · 할 일 · 기록
+    ("ops-progress", "진행 현황", "일정 · 개선 그래프"),
+    ("ops-decide", "결정할 일", "채택 판단 · 보고서"),
+    ("ops-launch", "실험 넣기 · 대기열", "제안 · 직접 넣기 · 대기열"),
     ("ops-search", "탐색 결과", "탐색별 상세"),
-    ("ops-records", "누적 기록", "모든 요청"),
+    ("ops-records", "누적 기록", "GPU 사용 · 모든 요청"),
 )
+SCREEN_GROUPS = (("ops-progress",), ("ops-decide", "ops-launch"), ("ops-search", "ops-records"))  # 현황 · 할 일 · 기록
 SCREEN_ICONS = {
     "ops-progress": '<path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v9.5h13V10"/>',
     "ops-decide": '<rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M8.2 12.2l2.6 2.6 5-5.6"/>',
@@ -71,6 +72,8 @@ PARAM_NAMES = {"norm": "정규화", "patch_seconds": "patch 길이", "stride_sec
                "train.warmup_epochs": "warmup epoch", "train.max_epochs": "epoch 상한"}
 VALUE_WORDS = {"mixing": "섞음", "independent": "신호별", "plateau": "정체 시 낮춤", "cosine": "코사인"}
 RECORD_LIMIT = 300  # requests listed in 누적 기록
+QUEUE_SHOWN = 6  # queue lines shown before the rest is folded
+KEEP_WORDS = "결정은 기록에 남고, 나중에 아래 '결정한 탐색' 목록에서 바꿀 수 있습니다."  # (12-21: no button was left to change it)
 P1_WORDS = {"need": "빼면 나빠짐", "drop": "빼면 좋아짐", "same": "차이 작음", "wait": "대기", "fail": "실패", "skip": "해당 없음"}
 
 
@@ -110,6 +113,14 @@ def _hm(t: datetime | None, now: datetime) -> str:
 
 def _day(t: datetime) -> str:
     return f"{t:%m-%d} ({oc.WEEKDAYS[t.weekday()]})"
+
+
+def _span(a: datetime, b: datetime, now: datetime) -> str:
+    """'12-20 18:22~12-21 14:42': the second date too when the span crosses midnight ('18:22~14:42' read as one day)."""
+
+    if a.date() == b.date():
+        return f"{_hm(a, now)}~{b:%H:%M}"
+    return f"{a:%m-%d %H:%M}~{b:%m-%d %H:%M}"
 
 
 def _pct(value: float | None) -> str:
@@ -308,7 +319,7 @@ def running_pill(state: dict[str, Any]) -> str:
     done, total = item.get("progress") or (0, 0)
     share = min(1.0, done / total) if total else 0.0
     end = board._t(item.get("end_at"))
-    tail = f"{done} / {total}" if total else ""
+    tail = f"{item.get('unit') or '작업'} {done}/{total}" if total else ""
     if end:
         tail += f" · 끝 {_hm(end, now)}"
     if queued:
@@ -318,11 +329,14 @@ def running_pill(state: dict[str, Any]) -> str:
 
 
 def badges(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """결정할 일: an unconfirmed report and the adoption cards; 실험 넣기: the proposals that can be queued now, also
+    those a decision opened after the report was confirmed (a spread once its study is adopted)."""
+
     report = latest_report(state)
     waiting = 0
     ok = 0
-    if report and not report_confirmed(state, report):
-        waiting += 1
+    if report:
+        waiting += 0 if report_confirmed(state, report) else 1
         ok = sum(1 for p in report["proposals"] if board.proposal_state(p, state["ctx"])["ok"])
     waiting += len(adoption_ready(state))
     idle = not any(i["status"] in ("running", "queued") for i in state["plan"])
@@ -388,12 +402,11 @@ def z_gantt(state: dict[str, Any]) -> str:
     failed = sum(1 for q in in_window if q.get("status") == "failed")
     idle, gaps = idle_gaps(state["requests"], max(t0, min((s["start"] for ln in lines for s in ln["spans"]), default=t0)), now)
     longest = max(gaps, key=lambda g: g[1] - g[0]) if gaps else None
-    rest = (f"GPU가 쉰 시간 {idle:.1f}시간 (가장 긴 때 {_hm(longest[0], now)}~{_hm(longest[1], now)})" if longest
+    rest = (f"GPU가 쉰 시간 {idle:.1f}시간 (가장 긴 때 {_span(longest[0], longest[1], now)})" if longest
             else "GPU가 쉰 시간 없음")
     head = (f'실험 일정 <span class="o-cnt">{t0:%m-%d} ~ {t1 - timedelta(minutes=1):%m-%d} · 요청 {len(in_window)}건 · '
             f"실패 {failed}</span>")
-    sub = (f"한 줄이 탐색 하나 (그 탐색 설정의 전파 · 신호 빼기도 같은 줄) · 오른쪽 글자는 결과 (기록 대비, seed 3개 확정) · "
-           f"{rest}")
+    sub = f"한 줄이 탐색 하나 · 확정 %는 검증 run, 채택 %는 교차검증 평균 (기록 대비) · {rest}"
     right = legend([("o-k-search", "탐색"), ("o-k-confirm", "상위 5개 확정"), ("o-k-cv", "교차검증"),
                     ("o-k-ref", "재현 확인"), ("o-k-spread", "설정 전파"), ("o-k-abl", "신호 빼기"),
                     ("o-k-dash", "제안 · 아직 안 넣음"), ("o-k-now", "지금"), ("o-k-warn", "대기열 빔")])
@@ -500,7 +513,8 @@ def _small(view: dict[str, Any], group: tuple[str, ...], first: bool) -> str:
     confirmed = (view.get("top") or {}).get("mean")
     svg = oc.best_curve(view.get("curve") or [], record, confirmed, int(view.get("budget") or 150), axis_labels=first)
     return (f'<div class="o-sm{dim}" title="{_e(view["name"])} · {_e(out["text"])}"><b>{_e(_card_title(view, group))}</b>'
-            f'<div class="s{em}"><i class="o-dot {OUTCOME_DOT.get(out["cls"], "")}"></i>{_e(out["text"])}</div>{svg}</div>')
+            f'<div class="s{em}"><i class="o-dot {OUTCOME_DOT.get(out["cls"], "")}"></i>{_e(out.get("short") or out["text"])}</div>'
+            f"{svg}</div>")
 
 
 def z_multiples(state: dict[str, Any]) -> str:
@@ -530,8 +544,7 @@ def z_multiples(state: dict[str, Any]) -> str:
 
 def progress_screen(state: dict[str, Any], zones: dict[str, str]) -> str:
     error = (f'<p class="o-empty">탐색 현황을 읽지 못했습니다: {_e(state["error"])}</p>' if state["error"] else "")
-    return ('<p class="o-h1sub">여태 한 실험, 지금 도는 실험, 얼마나 좋아졌는지를 모두 그래프로 · 결정이 필요한 일은 '
-            '"결정할 일"에서 글로 자세히</p>' + error
+    return ('<p class="o-h1sub">실험 일정과 개선 정도 (그래프) · 결정할 것은 "결정할 일" 화면에</p>' + error
             + zone("progress-gantt", zones["progress-gantt"])
             + '<div class="o-row3">' + zone("progress-pairs", zones["progress-pairs"])
             + zone("progress-forecast", zones["progress-forecast"]) + zone("progress-cv", zones["progress-cv"]) + "</div>"
@@ -568,10 +581,11 @@ def report_body(report: dict[str, Any]) -> str:
 
 
 def proposal_rows(report: dict[str, Any], state: dict[str, Any], live: bool) -> str:
-    """Each proposal with its reason, what it would queue and how long it takes; one that cannot be queued now says
-    why (already waiting, after an adoption …)."""
+    """Each proposal with its reason, what it would queue and how long it takes. Those that can be queued now come
+    first, open, with a check box; the others (already waiting, done, after an adoption …) are one line each with
+    their state, the reason folded under the title."""
 
-    out = []
+    out, later = [], []
     for p in report["proposals"]:
         s = board.proposal_state(p, state["ctx"])
         key = f"{report['id']}:{p['id']}"
@@ -596,12 +610,16 @@ def proposal_rows(report: dict[str, Any], state: dict[str, Any], live: bool) -> 
                    f'{"" if live else " disabled"} aria-label="{_e(p["title"])}">')
             cls = " on" if p["checked"] else ""
         else:
-            meta = st(s["cls"] or "", s["status"])
-            box = '<span class="o-cb off" aria-hidden="true"></span>'
-            cls = " off"
+            later.append(f'<details class="o-prop off o-pline" data-key="prop-{_e(key)}"><summary>'
+                         f'<span class="o-cb off" aria-hidden="true"></span><span class="tt">{_e(p["title"])}</span>'
+                         f'<span class="meta">{st(s["cls"] or "", s["status"])}</span></summary>'
+                         f'<div class="why">{why}</div></details>')
+            continue
         out.append(f'<label class="o-prop{cls}">{box}<span class="tt">{_e(p["title"])}</span>'
                    f'<span class="meta">{meta}</span><span class="why">{why}</span></label>')
-    return "".join(out) or '<p class="o-empty">제안이 없습니다.</p>'
+    if not out and later:
+        out.append('<p class="o-sub o-pnone">지금 넣을 수 있는 제안 없음 · 제목을 누르면 근거</p>')
+    return "".join(out + later) or '<p class="o-empty">제안이 없습니다.</p>'
 
 
 def proposal_actions(report: dict[str, Any], state: dict[str, Any], *, compact: bool = False) -> str:
@@ -622,12 +640,13 @@ def proposal_actions(report: dict[str, Any], state: dict[str, Any], *, compact: 
                    title="넣을 제안이 없습니다. 읽고 확인했다는 표시만 남깁니다")
     else:
         main = ""
-    note = "" if compact else btn("의견만 남기기", "note", data={"target": f"report:{rid}"},
-                                  title="아래 의견 칸의 글을 남깁니다 (대기열은 그대로)")
-    tail = ("GPU는 위쪽 '새 실험 GPU'를 따름" if compact else
+    note = "" if compact or (confirmed and not ok) else btn("의견만 남기기", "note", data={"target": f"report:{rid}"},
+                                                             title="아래 의견 칸의 글을 남깁니다 (대기열은 그대로)")
+    tail = ("" if not main else "GPU는 위쪽 '새 실험 GPU'를 따름" if compact else
             "넣은 뒤 10초 안에 되돌리기 · 남긴 의견은 다음 보고와 제안에 반영")
-    done = f'<span class="o-sub">{_e(_confirm_text(confirmed))}</span>' if confirmed else ""
-    return f'<div class="o-acts">{main}{note}<span class="o-sub o-live">{_e(tail)}</span>{done}</div>' + _skipped(confirmed)
+    tail = f'<span class="o-sub o-live">{_e(tail)}</span>' if tail else ""
+    # when it was confirmed is on the card's chip, not repeated here
+    return (f'<div class="o-acts">{main}{note}{tail}</div>' if main or note else "") + _skipped(confirmed)
 
 
 def _skipped(entry: dict[str, Any] | None) -> str:
@@ -656,12 +675,24 @@ def report_chip(state: dict[str, Any], report: dict[str, Any]) -> str:
 
 
 def report_card(report: dict[str, Any], state: dict[str, Any], live: bool) -> str:
+    """The latest experiment-end report: open until it is confirmed, then folded to one line (the proposals stay
+    listed, those that can still be queued open)."""
+
     rid = report["id"]
     head = _e(report["title"])
     sub = " · ".join(_e(x) for x in (report["author"], report["date"], report["scope"]) if x)
+    confirmed = report_confirmed(state, report)
+    text = report_body(report)
+    if confirmed:
+        parts = sum(1 for sec in report["sections"] if sec["heading"])
+        parts_text = f' <span class="o-sub">({parts}개 절)</span>' if parts else ""
+        text = (f'<details class="o-fold o-repfold" data-key="rep-body-{_e(rid)}"><summary>보고서 본문 펼치기{parts_text}'
+                f"</summary>{text}</details>")
+    open_props = any(board.proposal_state(p, state["ctx"])["ok"] for p in report["proposals"])
     memo = (f'<textarea class="o-memo o-live" data-memo="report:{_e(rid)}" rows="2" '
-            'placeholder="의견 (선택) · 예: APC 사이클 전용은 이번에 빼고 진행"></textarea>')
-    body = (report_body(report) + '<h4 class="o-ph">다음 실험 제안</h4>'
+            'placeholder="의견 (선택) · 예: APC 사이클 전용은 이번에 빼고 진행"></textarea>'
+            if not confirmed or open_props else "")
+    body = (text + '<h4 class="o-ph">다음 실험 제안</h4>'
             + zone("decide-props", proposal_rows(report, state, live))
             + (memo + zone("decide-acts", proposal_actions(report, state)) if live else ""))
     return card(head, body, sub=sub, right=zone("decide-chip", report_chip(state, report), "span"),
@@ -813,12 +844,12 @@ def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> st
         table = '<p class="o-sub">설정 비교는 탐색 기록을 읽을 수 있을 때 보입니다.</p>'
     spread = bool(view.get("spread"))
     if spread:
-        after = ("<ol><li>결정 기록에 남습니다. 마음이 바뀌면 보류를 누르면 됩니다.</li>"
+        after = (f"<ol><li>{KEEP_WORDS}</li>"
                  f"<li>이 대상도 {_e(view.get('source_title') or view.get('source'))} 탐색에서 채택한 설정을 씁니다 "
                  "(4단계 조합에서 이 설정으로 묶음).</li>"
                  "<li>보류하면 이 대상은 지금 설정 그대로이고, 따로 탐색할지는 다음 보고에서 제안합니다.</li></ol>")
     else:
-        after = ("<ol><li>결정 기록에 남습니다. 마음이 바뀌면 보류를 누르면 됩니다.</li>"
+        after = (f"<ol><li>{KEEP_WORDS}</li>"
                  "<li>'채택 뒤'로 표시된 제안(0.5초 조합 다시 계산 등)과 이 탐색의 설정 전파 · 신호 묶음 빼기가 "
                  "넣을 수 있게 바뀝니다.</li>"
                  "<li>다음 단계(공정 조건 탐색)는 이 설정에서 시작합니다.</li></ol>")
@@ -844,65 +875,130 @@ def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> st
 
 
 def z_adopt(state: dict[str, Any], live: bool) -> str:
-    ready = adoption_ready(state)
-    out = [adoption_card(v, state, live) for v in ready]
-    decided = [v for v in [*state["views"], *state.get("spreads", [])] if v.get("decision") and not v.get("replaced_by")]
-    if not ready:
-        grid = board.cv_grid(state["views"], state["requests"], state.get("spreads"))
-        running = sum(1 for r in grid if any(c["state"] in ("run", "wait") for c in r["cells"]))
-        waiting = len(state["ctx"]["cv_candidates"])
-        out.append(card("채택 판단", '<p class="o-empty">교차검증 5묶음이 끝난 탐색이 여기 하나씩 올라옵니다 · '
-                        f"지금 교차검증 진행·대기 {running}개 · 아직 안 넣은 확정 개선 {waiting}개</p>"))
-    if decided:
-        items = []
-        for v in decided:
-            d = v["decision"]
-            when = board._t(d.get("time"))
-            items.append(f"<li><time>{when:%m-%d}</time><span><b>{_e(v['title'])}</b> "
-                         f"{_e(board.DECISIONS.get(d['kind'], d['kind']))}{(' · ' + _e(d['text'])) if d.get('text') else ''}</span></li>"
-                         if when else "")
-        out.append(card("결정한 탐색 · 전파 대상", f'<ul class="o-hist">{"".join(items)}</ul>'))
-    return "".join(out)
+    """The adoption (and 전파) cards that wait for a decision, at the top of 결정할 일; nothing when none waits (the
+    rail says what comes next)."""
+
+    return "".join(adoption_card(v, state, live) for v in adoption_ready(state))
+
+
+def z_decided(state: dict[str, Any], live: bool) -> str:
+    """The current decision per study and 설정 전파 target, newest first, each with one button that changes it
+    (채택 ↔ 보류; the new decision is kept and can be taken back for 10 s like any other)."""
+
+    ready = {v["name"] for v in adoption_ready(state)}
+    decided = [v for v in [*state["views"], *state.get("spreads", [])]
+               if v.get("decision") and not v.get("replaced_by") and v["name"] not in ready]
+    if not decided:
+        return ""
+    decided.sort(key=lambda v: str(v["decision"].get("time") or ""), reverse=True)
+    rows = []
+    for v in decided:
+        d = v["decision"]
+        when = board._t(d.get("time"))
+        summary = board.cv_summary(v)
+        basis = f"{summary['wins']}/5 · 평균 {summary['mean']:+.1f}%" if summary and summary["done"] >= 5 else "-"
+        if d["kind"] == "adopt":
+            chip, act = st("good", "채택"), btn("보류로 바꾸기", "decide", cls="sm ghost", data={"kind": "hold", "target": v["name"]},
+                                                 title="지금 설정을 그대로 씁니다 (이미 넣은 요청은 대기열에 그대로)")
+        elif d["kind"] == "hold":
+            chip, act = st("", "보류"), btn("채택으로 바꾸기", "decide", cls="sm ghost", data={"kind": "adopt", "target": v["name"]},
+                                             title="새 설정을 씁니다 (전파 · 신호 빼기 제안이 열림)")
+        else:
+            chip, act = st("run", "다시 확인 중"), ""
+        memo = f'<div class="o-sub">{_e(d["text"])}</div>' if d.get("text") else ""
+        rows.append(f'<tr><td class="num">{_e(f"{when:%m-%d}" if when else "-")}</td><td>{_e(v["title"])}{memo}</td>'
+                    f'<td class="num">{_e(basis)}</td><td>{chip}</td><td class="act">{act if live else ""}</td></tr>')
+    kinds = [v["decision"]["kind"] for v in decided]
+    count = " · ".join(f"{board.DECISIONS[k]} {kinds.count(k)}" for k in ("adopt", "hold", "recheck") if kinds.count(k))
+    return card(f'결정한 탐색 · 전파 대상 <span class="o-cnt">{count}</span>',
+                '<div class="o-scroll short" data-scroll="decided"><table class="o-tab"><tr><th class="num">날짜</th>'
+                '<th>탐색 · 대상</th><th class="num">교차검증</th><th>결정</th><th></th></tr>' + "".join(rows) + "</table></div>",
+                sub="바꾸면 새 결정이 기록에 남음 · 이미 넣은 전파 · 신호 빼기 요청은 대기열에 그대로")
+
+
+def next_cards(state: dict[str, Any]) -> tuple[int, int, datetime | None]:
+    """Studies and 설정 전파 targets whose check requests wait or run: (how many, how many running, when the first
+    of them is expected to finish and come up as a card)."""
+
+    from ..hpo import spread_parts
+
+    ends: dict[str, list[datetime | None]] = {}
+    running: set[str] = set()
+    for i in state["plan"]:
+        kind = i.get("kind")
+        key = (i.get("study") if kind == "교차검증 확인" else
+               (spread_parts(i.get("name")) or {}).get("name") if kind == "전파 확인" else None)
+        if not key:
+            continue
+        ends.setdefault(key, []).append(board._t(i.get("end_at")))
+        if i.get("status") == "running":
+            running.add(key)
+    known = [max(t) for t in ends.values() if t and None not in t]
+    return len(ends), len(running), (min(known) if known else None)
 
 
 def z_wait(state: dict[str, Any]) -> str:
-    report = latest_report(state)
-    items = []
-    if report:
-        ok = sum(1 for p in report["proposals"] if board.proposal_state(p, state["ctx"])["ok"])
-        entry = report_confirmed(state, report)
-        items.append(f'<a class="o-wait{" on" if not entry else ""}" href="#rep-{_e(report["id"])}"><b>{_e(report["title"])}</b>'
-                     f'<span class="o-sub">제안 {len(report["proposals"])}건 중 지금 넣을 수 있는 것 {ok}건</span>'
-                     f"{report_chip(state, report)}</a>")
+    """What waits for a decision now (adoption cards, an unconfirmed report, proposals a decision opened) and what
+    comes next (checks still in the queue)."""
+
+    now = state["now"]
+    items, n = [], 0
     ready = adoption_ready(state)
-    grid = board.cv_grid(state["views"], state["requests"], state.get("spreads"))
     if ready:
         spread = sum(1 for v in ready if v.get("spread"))
         what = " · ".join(w for w in (f"채택 판단 {len(ready) - spread}건" if len(ready) > spread else "",
                                       f"전파 판단 {spread}건" if spread else "") if w)
-        items.append(f'<div class="o-wait on"><b>{what}</b><span class="o-sub">교차검증이 끝남 · 아래 카드에서 결정</span>'
-                     f'{st("warn", "결정 기다림")}</div>')
-    elif grid:
-        active = sum(1 for r in grid if any(c["state"] in ("run", "wait") for c in r["cells"]))
-        items.append(f'<div class="o-wait"><b>채택 판단 {len(grid)}건</b><span class="o-sub">교차검증이 끝나는 대로 하나씩 올라옴 · '
-                     f"진행·대기 {active}개</span>{st('', '교차검증 전')}</div>")
-    n = (0 if not report or report_confirmed(state, report) else 1) + len(ready)
-    return card(f'판단 대기 <span class="o-cnt">{n}건</span>', "".join(items) or '<p class="o-empty">기다리는 결정이 없습니다.</p>')
+        items.append(f'<a class="o-wait on" href="#ops-decide"><b>{what}</b><span class="o-sub">교차검증 5묶음이 끝남 · '
+                     f'이 화면 맨 위 카드</span>{st("warn", "결정 기다림")}</a>')
+        n += len(ready)
+    report = latest_report(state)
+    if report:
+        ok = sum(1 for p in report["proposals"] if board.proposal_state(p, state["ctx"])["ok"])
+        if not report_confirmed(state, report):
+            items.append(f'<a class="o-wait on" href="#rep-{_e(report["id"])}"><b>{_e(report["title"])}</b>'
+                         f'<span class="o-sub">제안 {len(report["proposals"])}건 · 지금 넣을 수 있는 것 {ok}건</span>'
+                         f'{st("warn", "확인 기다림")}</a>')
+            n += 1
+        elif ok:
+            items.append(f'<a class="o-wait on" href="#rep-{_e(report["id"])}"><b>넣을 수 있는 제안 {ok}건</b>'
+                         f'<span class="o-sub">{_e(report["title"])}</span>{st("warn", "넣기 기다림")}</a>')
+            n += 1
+    checks, active, first = next_cards(state)
+    if checks:
+        when = f" · 첫 카드 {_hm(first, now)} 예상" if first else ""
+        items.append(f'<div class="o-wait"><b>곧 올라올 판단 {checks}건</b><span class="o-sub">교차검증이 끝나는 대로 하나씩{when}</span>'
+                     f'{st("run" if active else "", "교차검증 중" if active else "대기열에 있음")}</div>')
+    if not n:
+        items.insert(0, '<p class="o-empty">지금 결정할 것은 없습니다.</p>')
+    return card(f'판단 대기 <span class="o-cnt">{n}건</span>', "".join(items))
 
 
 def z_history(state: dict[str, Any]) -> str:
+    """Decisions by day: a report's confirmations as one line (the requests added up), the studies adopted (held,
+    sent to 다시 확인) on one day as one line, and the direction decisions of ``configs/plan/decisions.yaml``.
+    What was taken back right away (되돌리기) is left out."""
+
+    reports: dict[str, list[dict[str, Any]]] = {}
+    days: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for e in board.live_entries(state["log"]):
+        when = board._t(e.get("time"))
+        target = str(e.get("target") or "")
+        if when is None:
+            continue
+        if e["kind"] == "report" and target.startswith("report:"):
+            reports.setdefault(target[7:], []).append({**e, "when": when})
+        elif e["kind"] in board.STUDY_DECISIONS:
+            days.setdefault((f"{when:%Y-%m-%d}", e["kind"]), []).append({**e, "when": when})
     rows = []
-    for e in state["log"]:
-        if e["kind"] in ("adopt", "hold", "recheck", "report"):
-            when = board._t(e.get("time"))
-            target = str(e.get("target") or "")
-            if target.startswith("report:"):
-                title = next((r["title"] for r in state["reports"] if r["id"] == target[7:]), target[7:])
-            else:
-                title = (state["by_name"].get(target) or {}).get("title") or target
-            word = board.DECISIONS[e["kind"]]
-            extra = f" · 요청 {e['requests']}건" if e.get("requests") else ""
-            rows.append((when or datetime.min, f"{title} {word}{extra}"))
+    for rid, entries in reports.items():
+        title = next((r["title"] for r in state["reports"] if r["id"] == rid), rid)
+        total = sum(int(e.get("requests") or 0) for e in entries)
+        extra = (f" · 요청 {total}건" if total else "") + (f" ({len(entries)}번 넣음)" if len(entries) > 1 else "")
+        rows.append((max(e["when"] for e in entries), f"{title} 확인{extra}"))
+    for (_, kind), entries in days.items():
+        names = list(dict.fromkeys((state["by_name"].get(str(e.get("target"))) or {}).get("title") or str(e.get("target"))
+                                   for e in entries))
+        rows.append((max(e["when"] for e in entries), f"{board.DECISIONS[kind]} {len(names)}건: {', '.join(names)}"))
     for p in board.past_decisions():
         try:
             when = datetime.fromisoformat(p["date"])
@@ -912,10 +1008,12 @@ def z_history(state: dict[str, Any]) -> str:
     rows.sort(key=lambda r: r[0], reverse=True)
     items = "".join(f"<li><time>{t:%m-%d}</time><span>{_e(text)}</span></li>" for t, text in rows[:20])
     return card("결정 기록", f'<ul class="o-hist">{items}</ul>' if items else '<p class="o-empty">아직 없음</p>',
-                sub="채택 · 보류 · 방향 결정이 날짜와 함께 남음")
+                sub="방향 결정 · 보고 확인 · 탐색 채택과 보류 (같은 날 같은 결정은 한 줄)")
 
 
 def z_notes(state: dict[str, Any]) -> str:
+    """Notes left on the page (none: no card)."""
+
     items = []
     for e in board.notes(state["log"])[:12]:
         when = board._t(e.get("time"))
@@ -925,19 +1023,23 @@ def z_notes(state: dict[str, Any]) -> str:
         word = board.DECISIONS.get(e["kind"], e["kind"])
         items.append(f'<li><time>{when:%m-%d}</time><span><b>{_e(where)}</b> <span class="o-sub">{_e(word)}</span>'
                      f"<br>{_e(e['text'])}</span></li>" if when else "")
-    body = f'<ul class="o-hist">{"".join(items)}</ul>' if items else '<p class="o-empty">아직 없음</p>'
-    return card("남긴 의견", body, sub="화면에서 남긴 의견은 다음 보고와 제안에 반영됩니다")
+    if not any(items):
+        return ""
+    return card("남긴 의견", f'<ul class="o-hist">{"".join(items)}</ul>', sub="다음 보고와 제안에 반영됩니다")
 
 
 def decide_screen(state: dict[str, Any], zones: dict[str, str], live: bool) -> str:
+    """Cards that wait for a decision first, then the latest report (folded once confirmed), the decisions made
+    (with a button to change each) and older reports; the rail says what waits and what was decided when."""
+
     report = latest_report(state)
     main = (report_card(report, state, live) if report else
             card("실험 종료 보고", '<p class="o-empty">아직 보고서가 없습니다. 실험이 끝나면 보고서와 다음 실험 제안이 올라옵니다.</p>'))
     rail = zone("decide-wait", zones["decide-wait"]) + zone("decide-history", zones["decide-history"]) + zone(
         "decide-notes", zones["decide-notes"])
-    return ('<p class="o-h1sub">같이 논의하고 채택할 것만 모은 곳 · 글이 길어도 근거를 다 보여 주고, 버튼은 한 번만 누르면 됨 '
-            '(10초 안에 되돌리기)</p>'
-            f'<div class="o-two"><div>{main}{zone("decide-adopt", zones["decide-adopt"])}{old_reports(state)}</div>'
+    return ('<p class="o-h1sub">채택 판단과 실험 종료 보고 · 버튼은 한 번, 누른 뒤 10초 안에 되돌릴 수 있음</p>'
+            f'<div class="o-two"><div>{zone("decide-adopt", zones["decide-adopt"])}{main}'
+            f'{zone("decide-decided", zones["decide-decided"])}{old_reports(state)}</div>'
             f"<div>{rail}</div></div>")
 
 
@@ -1033,7 +1135,7 @@ def z_launch_props(state: dict[str, Any], live: bool) -> str:
         return card("다음 실험 제안", '<p class="o-empty">제안이 없습니다. 실험이 끝나면 실험 종료 보고와 함께 올라옵니다.</p>')
     return card(f'다음 실험 제안 <span class="o-cnt">{_e(report["title"])}에서</span>',
                 proposal_rows(report, state, live) + (proposal_actions(report, state, compact=True) if live else ""),
-                sub='근거와 예상 시간을 읽고 체크한 것만 넣음 · 보고서 원문은 "결정할 일"', right=report_chip(state, report))
+                sub='체크한 것만 넣음 · 보고서 본문은 "결정할 일"', right=report_chip(state, report))
 
 
 def z_pick_cv(state: dict[str, Any], live: bool) -> str:
@@ -1049,8 +1151,15 @@ def z_pick_cv(state: dict[str, Any], live: bool) -> str:
         minutes = (float(fit) * board.CV_REQUESTS * ctx.get("factor", 1.0)
                    if fit is not None and math.isfinite(float(fit)) else None)
         summary = board.cv_summary(v)
-        if summary and summary["done"] >= 5:
-            state_cell = st("good" if summary["adopt"] else "warn", f"{summary['wins']}/5 · {'채택 권장' if summary['adopt'] else '보류 권장'}")
+        decision = (v.get("decision") or {}).get("kind")
+        if summary and summary["done"] >= 5 and decision in ("adopt", "hold"):
+            state_cell = st("good" if decision == "adopt" else "", f"{summary['wins']}/5 · {board.DECISIONS[decision]}")
+            act = ""
+        elif summary and summary["done"] >= 5 and v["name"] in ctx["cv_active"]:
+            state_cell, act = st("run", "다시 확인 중"), ""
+        elif summary and summary["done"] >= 5:
+            state_cell = st("good" if summary["adopt"] else "warn",
+                            f"{summary['wins']}/5 · {'채택 권장' if summary['adopt'] else '보류 권장'} · 결정 기다림")
             act = ""
         elif v["name"] in ctx["cv_active"]:
             state_cell, act = st("run", "대기열에 있음"), ""
@@ -1150,10 +1259,10 @@ def z_queue(state: dict[str, Any], live: bool) -> str:
                    title="되돌릴 수 없어 한 번 더 묻습니다. 극한 탐색은 끝난 trial이 남고, 다시 넣으면 이어서 합니다")
         log = (f'<details class="o-log" data-log="{_e(i["id"])}" data-key="log-{_e(i["id"])}"><summary class="o-btn sm ghost o-live">'
                f'{icon("log")}로그</summary><pre class="o-code">…</pre></details>')
-        out.append(f'<div class="o-qi run"><div class="h">{st("run", "실행 중")}<b>{_e(item_title(i, state))}</b>'
-                   f'<div class="r">{log if live else ""}{stop}</div></div>'
+        out.append(f'<div class="o-qi run"><div class="h">{st("run", "실행 중")}<b>{_e(item_title(i, state))}</b></div>'
                    f'<div class="o-pb"><i style="width:{100 * share:.1f}%"></i></div>'
-                   f'<div class="o-sub">{_e(" · ".join(b for b in bits if b))}</div></div>')
+                   f'<div class="w"><span class="o-sub">{_e(" · ".join(b for b in bits if b))}</span>'
+                   f'<div class="r">{log if live else ""}{stop}</div></div></div>')
     end = board.queue_end(plan)
     gpus = len(state["gpus"])
     if not running and not queued:
@@ -1167,6 +1276,7 @@ def z_queue(state: dict[str, Any], live: bool) -> str:
             groups[-1].append(i)
         else:
             groups.append([i])
+    lines = []
     for place, g in enumerate(groups):
         first, last = g[0], g[-1]
         start, end_ = board._t(first.get("start_at")), board._t(last.get("end_at"))
@@ -1181,18 +1291,37 @@ def z_queue(state: dict[str, Any], live: bool) -> str:
         acts = ((btn("먼저", "front", cls="sm ghost", data={"ids": ids}, ic="up", title="실행 중인 것 바로 다음으로 옮깁니다")
                  if place else "") + btn("빼기", "remove", cls="sm ghost", data={"ids": ids}, ic="x",
                                          title="대기열에서 뺍니다 (10초 안에 되돌리기)"))
-        out.append(f'<div class="o-qi"><div class="h">{st("", label)}<b>{_e(title)}</b><div class="r">{acts}</div></div>'
-                   f'<div class="o-sub">{_e(when)}</div></div>')
+        lines.append(f'<div class="o-qi"><div class="h">{st("", label)}<b>{_e(title)}</b></div>'
+                     f'<div class="w"><span class="o-sub">{_e(when)}</span><div class="r">{acts}</div></div></div>')
+    out += lines[:QUEUE_SHOWN]
+    if len(lines) > QUEUE_SHOWN:  # the rest folded: a long queue no longer pushes everything else down
+        rest = [i for g in groups[QUEUE_SHOWN:] for i in g]
+        last_end = board._t(rest[-1].get("end_at"))
+        tail = f" · {_hm(last_end, now)} 모두 끝 예상" if last_end else ""
+        out.append(f'<details class="o-fold o-qmore" data-key="queue-more"><summary>나머지 {len(lines) - QUEUE_SHOWN}묶음 · '
+                   f"요청 {len(rest)}건{_e(tail)}</summary>{''.join(lines[QUEUE_SHOWN:])}</details>")
     recent = [q for q in state["requests"] if q.get("status") in ("done", "failed", "cancelled") and q.get("finished")
               and not q.get("removed")]
     recent.sort(key=lambda q: str(q.get("finished")), reverse=True)
-    if recent:
-        rows = "".join(f'<div class="o-done"><time>{_e(_hm(board._t(q["finished"]), now))}</time><b>{_e(_request_title(q, state))}</b>'
-                       f'{st({"done": "good", "failed": "bad"}.get(q["status"], ""), {"done": "완료", "failed": "실패", "cancelled": "취소"}[q["status"]])}</div>'
-                       for q in recent[:5])
-        out.append(f'<h4>최근 끝남</h4>{rows}<div class="o-sub">전체 목록은 "누적 기록"</div>')
+    finished: list[dict[str, Any]] = []  # a study's requests that ended one after another as one line
+    for q in recent:
+        title = _request_title(q, state)
+        if finished and finished[-1]["title"] == title and finished[-1]["status"] == q["status"]:
+            finished[-1]["n"] += 1
+            continue
+        if len(finished) == 5:
+            break
+        finished.append({"title": title, "status": q["status"], "time": board._t(q["finished"]), "n": 1})
+    if finished:
+        words = {"done": "완료", "failed": "실패", "cancelled": "취소"}
+        rows = []
+        for f in finished:
+            count = f" · {f['n']}건" if f["n"] > 1 else ""
+            rows.append(f'<div class="o-done"><time>{_e(_hm(f["time"], now))}</time><b>{_e(f["title"] + count)}</b>'
+                        f'{st({"done": "good", "failed": "bad"}.get(f["status"], ""), words[f["status"]])}</div>')
+        out.append("<h4>최근 끝남</h4>" + "".join(rows) + '<div class="o-sub">전체 목록은 "누적 기록"</div>')
     head = f'대기열 <span class="o-cnt">실행 {len(running)} · 대기 {len(queued)}</span>'
-    sub = "순서 바꾸기 · 빼기는 한 번 누르고 되돌리기로 취소 · 같은 탐색의 요청은 한 줄로 묶음"
+    sub = "같은 탐색의 요청은 한 줄 · 먼저 · 빼기는 10초 안에 되돌리기 가능"
     if queued and not state["worker"] and not running:
         sub += " · 작업자가 멈춰 있어 다음 넣기 때 다시 깨어납니다"
     return card(head, "".join(out), sub=sub)
@@ -1209,8 +1338,8 @@ def launch_screen(state: dict[str, Any], zones: dict[str, str], live: bool) -> s
              + (f'<div data-paneset="pick" data-pane="file" hidden>{file_pane()}</div>'
                 f'<div data-paneset="pick" data-pane="form" hidden>{form_pane()}</div>' if live else ""))
     pick = card("직접 고르기", tabs + panes, sub='넣는 곳은 여기 하나 · 어느 탭이든 "넣기" 한 번이면 오른쪽 대기열에 바로 들어감')
-    return ('<p class="o-h1sub">넣기 · 순서 · 빼기를 한 화면에서 · 두 번 누르는 확인 대신 10초 되돌리기 · 되돌릴 수 없는 중지만 '
-            "한 번 더 확인</p>" + zone("launch-timeline", zones["launch-timeline"])
+    return ('<p class="o-h1sub">제안 넣기 · 직접 고르기 · 대기열 순서 · 넣거나 뺀 뒤 10초 안에 되돌릴 수 있음 (중지만 두 번 확인)</p>'
+            + zone("launch-timeline", zones["launch-timeline"])
             + f'<div class="o-two wide"><div>{zone("launch-props", zones["launch-props"])}{pick}</div>'
             f'<div>{zone("launch-queue", zones["launch-queue"])}</div></div>')
 
@@ -1311,7 +1440,7 @@ def search_screen(state: dict[str, Any], zones: dict[str, str], ledger: pd.DataF
              f"{explore_html(ledger)}</details>"
              f'<details class="o-fold" data-key="old-first"><summary><b>모델 선정 단계별 현황</b> (PatchTST 먼저: 대상별 판정)</summary>'
              f"{first_html(ledger)}</details>")
-    return ('<p class="o-h1sub">극한 탐색 하나하나의 결과와 근거 · "자세히"를 펼치면 상위 trial, 교차검증 묶음별 값, 실패 이유</p>'
+    return ('<p class="o-h1sub">극한 탐색별 결과 · "자세히"에 상위 trial · 교차검증 묶음별 값 · 실패 이유</p>'
             + card(f'극한 탐색 <span class="o-cnt">{sum(1 for v in state["views"] if "name" in v)}개 · 목록 안에서 스크롤</span>',
                    zone("search-list", zones["search-list"]),
                    sub="결과는 누적 기록의 지금 설정(seed 평균)과 비교 · 음수가 나아진 것 · 탐색 최고는 seed 1개 값이라 확정(seed 3개)이 결론")
@@ -1358,7 +1487,7 @@ def z_records(state: dict[str, Any]) -> str:
 
 
 def records_screen(zones: dict[str, str]) -> str:
-    return ('<p class="o-h1sub">언제 무엇을 얼마나 돌렸는지 · GPU가 쉰 날이 그래프에서 바로 보임</p>'
+    return ('<p class="o-h1sub">언제 무엇을 얼마나 돌렸는지 (날짜별 GPU 사용 시간과 모든 요청)</p>'
             + zone("records", zones["records"]))
 
 
@@ -1375,8 +1504,8 @@ def zones(state: dict[str, Any], *, live: bool) -> dict[str, str]:
         "decide-props": proposal_rows(report, state, live) if report else "",
         "decide-acts": proposal_actions(report, state) if report and live else "",
         "decide-chip": report_chip(state, report) if report else "",
-        "decide-adopt": z_adopt(state, live), "decide-wait": z_wait(state), "decide-history": z_history(state),
-        "decide-notes": z_notes(state),
+        "decide-adopt": z_adopt(state, live), "decide-decided": z_decided(state, live), "decide-wait": z_wait(state),
+        "decide-history": z_history(state), "decide-notes": z_notes(state),
         "launch-timeline": z_timeline(state), "launch-props": z_launch_props(state, live),
         "pick-cv": z_pick_cv(state, live), "pick-hpo": z_pick_hpo(state, live), "launch-queue": z_queue(state, live),
         "search-list": z_search(state, live), "records": z_records(state),
@@ -1418,7 +1547,8 @@ def empty_state(work_root: Path, error: str = "", now: datetime | None = None) -
 OPS_CSS = """
 .ops{--raised:color-mix(in srgb,var(--surface) 82%,var(--text) 6%)}
 .o-h1sub{color:var(--muted);font-size:13px;margin:-6px 0 16px}
-.o-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 16px;min-width:0}
+.o-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 16px;min-width:0;
+  scroll-margin-top:72px}
 .o-chead{display:flex;align-items:flex-start;gap:10px;margin-bottom:10px}
 .o-chead>div:first-child{min-width:0}
 .o-chead .o-r{margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
@@ -1467,6 +1597,13 @@ h4.o-ph{font-size:12.5px;color:var(--muted);font-weight:700;margin:18px 0 4px}
 .o-prop.on{border-color:color-mix(in srgb,var(--s1) 60%,transparent);background:color-mix(in srgb,var(--s1) 7%,transparent)}
 .o-prop.off{cursor:default} .o-prop.off .tt,.o-prop.off .why{color:var(--muted)}
 .o-cb{width:18px;height:18px;margin:2px 0 0;accent-color:var(--s1)} span.o-cb.off{display:block;border:1.5px dashed var(--axis);border-radius:5px}
+details.o-pline{display:block;padding:7px 14px;margin:6px 0;cursor:default}
+details.o-pline>summary{display:grid;grid-template-columns:26px 1fr auto 12px;gap:3px 10px;align-items:center;list-style:none;cursor:pointer}
+details.o-pline>summary::-webkit-details-marker{display:none}
+details.o-pline>summary::after{content:"";width:6px;height:6px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);
+  transform:rotate(45deg);margin:-3px 0 0 2px} details.o-pline[open]>summary::after{transform:rotate(225deg);margin:3px 0 0 2px}
+details.o-pline .tt{font-size:13.5px;font-weight:500} details.o-pline span.o-cb.off{width:16px;height:16px;margin:0}
+details.o-pline .why{margin:6px 0 2px 36px;font-size:13px;line-height:1.6} .o-pnone{margin:8px 0 0}
 .o-prop .tt{font-size:14px;font-weight:600} .o-prop .meta{text-align:right;font-size:12.5px;color:var(--text2);white-space:nowrap}
 .o-prop .why{grid-column:2/4;font-size:13px;color:var(--text2);line-height:1.6} .o-names{color:var(--muted);font-size:12px;margin-top:3px}
 textarea.o-memo{display:block;width:100%;border:1px solid var(--axis);border-radius:9px;padding:9px 12px;color:var(--text);font:inherit;
@@ -1481,7 +1618,7 @@ table.o-tab,table.o-diff{width:100%;border-collapse:collapse;background:transpar
 .o-tab td.act{text-align:right;white-space:nowrap} .o-tab td.act .o-btn+.o-btn{margin-left:6px}
 .o-tab tr.grp th{padding-top:12px;color:var(--text2);font-weight:600} .o-tab tr.dim td{opacity:.55}
 .o-diff td{font-size:12.5px;padding:6px 10px} .o-diff td:first-child{color:var(--text2)} .o-diff td.new{font-weight:600}
-.o-scroll{max-height:440px;overflow:auto;overscroll-behavior:contain} .o-scroll.tall{max-height:640px}
+.o-scroll{max-height:440px;overflow:auto;overscroll-behavior:contain} .o-scroll.tall{max-height:640px} .o-scroll.short{max-height:320px}
 .o-scroll th{position:sticky;top:0;z-index:1;background:var(--surface)}
 .o-search-t tr.o-more td{padding:0 10px 6px;border-bottom:1px solid var(--line)} .o-search-t tr:has(+tr.o-more) td{border-bottom:0}
 .o-mini{width:130px} .o-mini svg{width:120px}
@@ -1489,10 +1626,14 @@ details.o-fold{background:transparent;border:0;padding:0;margin:4px 0}
 details.o-fold>summary{font-weight:500;color:var(--text2);font-size:12.5px;cursor:pointer}
 .o-card details.o-fold+details.o-fold{margin-top:8px}
 details.o-skip{margin-top:8px} details.o-skip ul{margin:4px 0 0 18px;padding:0;font-size:12.5px;color:var(--text2)}
+details.o-repfold{margin:0 0 4px} details.o-repfold>summary{font-size:13px} details.o-repfold[open]>summary{margin-bottom:6px}
+details.o-qmore{margin:2px 0 10px} details.o-qmore>summary{padding:6px 2px} details.o-qmore[open]>summary{margin-bottom:8px}
 .o-qi{border:1px solid var(--line);border-radius:10px;padding:11px 12px;margin-bottom:8px}
 .o-qi.run{border-color:color-mix(in srgb,var(--s1) 45%,transparent)}
 .o-qi .h{display:flex;align-items:center;gap:8px;flex-wrap:wrap} .o-qi .h b{font-size:13px}
-.o-qi .h .r{margin-left:auto;display:flex;gap:6px;align-items:center}
+.o-qi .w{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;margin-top:3px}
+.o-qi .w .r{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.o-qi .w .r:has(>details.o-log[open]){flex-basis:100%;margin-left:0;justify-content:flex-end}
 .o-pb{height:6px;border-radius:999px;background:color-mix(in srgb,var(--s1) 20%,transparent);overflow:hidden;margin:8px 0 5px}
 .o-pb i{display:block;height:100%;background:var(--s1)}
 .o-warnbox{border:1px dashed color-mix(in srgb,var(--warning) 60%,transparent);background:color-mix(in srgb,var(--warning) 7%,transparent);
@@ -1508,9 +1649,9 @@ pre.o-code,textarea.o-code{font:12px/1.5 ui-monospace,Consolas,monospace;backgro
 ul.o-hist{list-style:none;margin:0;padding:0} .o-hist li{display:grid;grid-template-columns:46px 1fr;gap:10px;padding:8px 0;
   border-bottom:1px solid var(--line);font-size:13px;line-height:1.55} .o-hist li:last-child{border-bottom:0}
 .o-hist time{color:var(--muted);font-variant-numeric:tabular-nums}
-.o-wait{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:10px 12px;border-radius:9px;border:1px solid var(--line);
+.o-wait{display:flex;flex-direction:column;align-items:flex-start;gap:3px;padding:10px 12px;border-radius:9px;border:1px solid var(--line);
   margin-bottom:8px;color:var(--text);text-decoration:none} .o-wait.on{border-color:color-mix(in srgb,var(--s1) 55%,transparent);box-shadow:inset 3px 0 0 var(--s1)}
-.o-wait b{font-size:13px} .o-wait .o-sub{grid-column:1} .o-wait .o-st{grid-row:1/3;grid-column:2;align-self:center}
+.o-wait b{font-size:13px;line-height:1.45} .o-wait .o-st{margin-top:2px}
 .o-smgrid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px}
 .o-smcap{grid-column:1/-1;font-size:12px;color:var(--text2);font-weight:600;margin:6px 0 -2px;display:flex;gap:8px;align-items:center}
 .o-smcap span{color:var(--muted);font-weight:400}

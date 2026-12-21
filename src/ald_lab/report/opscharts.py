@@ -35,6 +35,18 @@ def txt(x: float, y: float, text: Any, cls: str = "o-t", anchor: str = "start", 
     return f'<text x="{x:.1f}" y="{y:.1f}" class="{cls}{extra}" text-anchor="{anchor}">{_e(text)}</text>'
 
 
+def fit_text(text: str, size: float, room: float) -> str:
+    """``text`` cut to ``room`` pixels with "…" at the end (whole when it fits, empty when nothing does)."""
+
+    if text_width(text, size) <= room:
+        return text
+    out = text
+    while out and text_width(out + "…", size) > room:
+        out = out[:-1]
+    out = out.rstrip(" ·,")
+    return out + "…" if out else ""
+
+
 def _svg(width: float, height: float, body: list[str], label: str) -> str:
     return (f'<svg class="ops-chart" viewBox="0 0 {width:.0f} {height:.0f}" role="img" aria-label="{_e(label)}">'
             + "".join(body) + "</svg>")
@@ -72,6 +84,40 @@ def merge_blocks(blocks: list[dict[str, Any]], gap_minutes: float = 10) -> list[
     return out
 
 
+def note_spot(spans: list[tuple[float, float]], done_ends: list[float], planned_starts: list[float], w: float,
+              lo: float, hi: float) -> tuple[float, str, float]:
+    """Where a row's note goes: ``(x, anchor, room in px)``, never left of ``lo`` (the row labels) or right of ``hi``.
+
+    In order: right after the finished blocks when a later planned block leaves room (the result next to what
+    produced it, not after a check planned much later), after every block, the widest gap between blocks (after the
+    confirmation, before a later check), then just before the first block. When none holds the whole note, the
+    widest of them if it is at least 120 px (the note is cut to fit), else over the row's own bars from its first
+    block (the halo keeps the words readable)."""
+
+    spans = sorted(spans)
+    first, last = spans[0][0], max(e for _, e in spans)
+    spots: list[tuple[float, str, float]] = []
+    later = [s for s in planned_starts if done_ends and s > max(done_ends)]
+    if later:
+        spots.append((max(done_ends) + 6, "start", min(later) - max(done_ends) - 12))
+    spots.append((last + 6, "start", hi - last - 6))
+    gaps, reach = [], spans[0][1]
+    for start, end in spans[1:]:
+        if start - reach > 12:
+            gaps.append((reach + 6, "start", start - reach - 12))
+        reach = max(reach, end)
+    spots += sorted(gaps, key=lambda g: -g[2])
+    spots.append((first - 6, "end", first - 6 - lo))
+    whole = next((s for s in spots if s[2] >= w), None)
+    if whole:
+        return whole
+    widest = max(spots, key=lambda s: s[2])
+    if widest[2] >= 120:
+        return widest
+    x = min(max(lo, first), hi - 60)
+    return x, "start", hi - x
+
+
 def lanes(rows: list[dict[str, Any]], now: datetime, t0: datetime, t1: datetime, *, width: int = 1128,
           label_w: int = 170, pitch: int = 19, bar: int = 10, empty_from: datetime | None = None,
           ticks: str = "day", label: str = "일정") -> str:
@@ -79,7 +125,8 @@ def lanes(rows: list[dict[str, Any]], now: datetime, t0: datetime, t1: datetime,
 
     ``rows``: ``{"label", "strong", "blocks": [{"start", "end", "cls", "state"}], "note", "note_cls"}``. A block in
     state ``running`` is drawn as its planned extent (dashed) filled up to now; ``queued`` and ``ghost`` blocks are
-    dashed outlines. ``empty_from`` draws the amber band from when the queue runs dry."""
+    dashed outlines. ``empty_from`` draws the amber band from when the queue runs dry. A row's note goes where it
+    fits (:func:`note_spot`) and never over the row labels; one cut short keeps its full text as a tooltip."""
 
     right = 8
     hours = max(1.0, (t1 - t0).total_seconds() / 3600)
@@ -121,7 +168,7 @@ def lanes(rows: list[dict[str, Any]], now: datetime, t0: datetime, t1: datetime,
         attrs = f' data-prop="{_e(row["prop"])}"' if row.get("prop") else ""
         group = [f"<g{attrs}>"]
         group.append(txt(label_w - 10, y + bar - 1, row["label"], "o-b" if row.get("strong") else "o-t", "end"))
-        ends, starts, done_ends, planned_starts = [], [], [], []
+        ends, starts, done_ends, planned_starts, spans = [], [], [], [], []
         for b in merge_blocks(row.get("blocks") or []):
             start, end = b["start"], b.get("end")
             if start is None:
@@ -148,18 +195,14 @@ def lanes(rows: list[dict[str, Any]], now: datetime, t0: datetime, t1: datetime,
                 ends.append(xe)
                 done_ends.append(xe)
             starts.append(xs)
-        if row.get("note") and (ends or starts):
+            spans.append((xs, max(ends[-1], xs)))
+        if row.get("note") and spans:
             note = str(row["note"])
-            w = text_width(note, 11.5)
             cls_note = row.get("note_cls") or "o-t"
-            later = [s for s in planned_starts if done_ends and s > max(done_ends)]
-            if done_ends and later and min(later) - max(done_ends) > w + 18:
-                # the result next to what produced it, not after a check planned much later
-                notes.append((f"<g{attrs}>", txt(max(done_ends) + 6, y + bar - 1, note, cls_note, "start", True)))
-            elif w <= width - right - (max(ends) + 6) or not starts:
-                notes.append((f"<g{attrs}>", txt(max(ends) + 6, y + bar - 1, note, cls_note, "start", True)))
-            else:
-                notes.append((f"<g{attrs}>", txt(min(starts) - 6, y + bar - 1, note, cls_note, "end", True)))
+            at, anchor, room = note_spot(spans, done_ends, planned_starts, text_width(note, 11.5), label_w + 4, width - right)
+            shown = fit_text(note, 11.5, room)
+            tip = f"<title>{_e(note)}</title>" if shown != note else ""
+            notes.append((f"<g{attrs}>", tip + txt(at, y + bar - 1, shown, cls_note, anchor, True)))
         group.append("</g>")
         out.extend(group)
     if t0 <= now <= t1:
@@ -352,16 +395,21 @@ def cv_cells(rows: list[dict[str, Any]], *, width: int = 344, label_w: int = 104
 
 
 def fold_dumbbell(folds: list[dict[str, Any]], unit: str, *, metric: str = "MAE", width: int = 330) -> str:
-    """Current (gray) and new (blue) setting per fold and the mean of their MAE, with the change in % at the right.
-    The mean row is the change of the fold-mean MAE; the verdict uses the mean of the per-fold changes, which can
-    differ when one fold's error is much larger (12-20), so the row says MAE 평균."""
+    """Current (gray) and new (blue) setting per fold with the change in % at the right, and under them the one
+    average the verdict uses: the mean of the per-fold changes. (Until 12-21 a row also showed the change of the
+    fold-mean MAE, a second "평균" that differed when one fold's error was much larger.)"""
 
-    rows = [(f"묶음 {i + 1}", f["current"], f["best"]) for i, f in enumerate(folds)
-            if f.get("current") is not None and f.get("best") is not None]
+    rows = []
+    for i, f in enumerate(folds):
+        cur, new = f.get("current"), f.get("best")
+        if cur is None or new is None:
+            continue
+        change = f.get("change_pct")
+        rows.append((f"묶음 {i + 1}", float(cur), float(new),
+                     float(change) if change is not None else ((float(new) / float(cur) - 1) * 100 if cur else 0.0)))
     if not rows:
         return ""
-    rows.append(("MAE 평균", sum(r[1] for r in rows) / len(rows), sum(r[2] for r in rows) / len(rows)))
-    values = [v for r in rows for v in r[1:]]
+    values = [v for r in rows for v in r[1:3]]
     span = max(values) - min(values) or abs(max(values)) * 0.1 or 1.0
     lo, hi = min(values) - span * 0.15, max(values) + span * 0.15
     left, right, top, pitch = 70, 54, 26, 27
@@ -376,21 +424,22 @@ def fold_dumbbell(folds: list[dict[str, Any]], unit: str, *, metric: str = "MAE"
         v = lo + (hi - lo) * i / 3
         out.append(f'<line class="o-grid" x1="{x(v):.1f}" x2="{x(v):.1f}" y1="{top - 4}" y2="{base}"/>')
         out.append(txt(x(v), base + 15, f"{v:.3g}", "o-m", "middle"))
-    for i, (lab, cur, new) in enumerate(rows):
+    for i, (lab, cur, new, change) in enumerate(rows):
         yy = top + i * pitch + 8
-        mean = lab == "MAE 평균"
-        if mean:
-            out.append(f'<line class="o-axis" x1="{left - 50}" x2="{width - 10}" y1="{yy - 13}" y2="{yy - 13}"/>')
-        out.append(txt(left - 10, yy + 4, lab, "o-b" if mean else "o-t", "end"))
+        out.append(txt(left - 10, yy + 4, lab, "o-t", "end"))
         out.append(f'<line class="o-stem" x1="{x(new):.1f}" x2="{x(cur):.1f}" y1="{yy}" y2="{yy}"/>')
         out.append(f'<circle class="o-nonefill" cx="{x(cur):.1f}" cy="{yy}" r="5"/>')
         out.append(f'<circle class="o-search" cx="{x(new):.1f}" cy="{yy}" r="5"/>')
-        change = (new / cur - 1) * 100 if cur else 0.0
-        out.append(txt(width - 10, yy + 4, f"{change:+.1f}%", "o-b", "end"))
+        out.append(txt(width - 10, yy + 4, f"{change:+.1f}%", "o-b" if change < 0 else "o-t", "end"))
+    mean = sum(r[3] for r in rows) / len(rows)
+    yy = base + 36
+    out.append(f'<line class="o-axis" x1="{left - 50}" x2="{width - 10}" y1="{base + 22}" y2="{base + 22}"/>')
+    out.append(txt(left - 50, yy + 4, "묶음별 변화의 평균 (판정 기준)", "o-t"))
+    out.append(txt(width - 10, yy + 4, f"{mean:+.1f}%", "o-b", "end"))
     out.append('<circle class="o-nonefill" cx="64" cy="12" r="4.5"/>' + txt(72, 16, "지금 설정", "o-t"))
     out.append('<circle class="o-search" cx="136" cy="12" r="4.5"/>' + txt(144, 16, "새 설정", "o-t"))
     out.append(txt(width - 10, 16, f"{metric} ({unit})" if unit else metric, "o-m", "end"))
-    return _svg(width, base + 22, out, "묶음별 지금 설정과 새 설정")
+    return _svg(width, yy + 14, out, "묶음별 지금 설정과 새 설정")
 
 
 def daily_stack(days: list[dict[str, Any]], *, width: int = 700, height: int = 170) -> str:

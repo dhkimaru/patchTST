@@ -76,6 +76,7 @@ def test_screens_follow_the_study_and_the_report(study_lab, monkeypatch):
     quiet = "".join(ops.sections(state, live=False).values())
     assert 'data-act="props"' not in quiet and "<textarea" not in quiet  # view-only: nothing to type or confirm
     assert "Claude" not in page + quiet + ops.OPS_JS  # the screens name no assistant (user request 12-21)
+    assert "o-repfold" not in page  # a report still to confirm is read in full
     # five folds in: the study waits for 채택 or 보류, with the review opinion and the settings that change
     folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9, "change_pct": -10.0} for i in range(1, 6)]
     monkeypatch.setattr(hpo, "cv_results", lambda spec, paths_: {"metric": "mae", "folds": folds, "verdict": "채택 권장"})
@@ -89,6 +90,21 @@ def test_screens_follow_the_study_and_the_report(study_lab, monkeypatch):
     board.add_decision(paths.work_root, "recheck", "opsy")
     adopt = ops.zones(ops.gather(paths), live=True)["decide-adopt"]
     assert "다시 확인 끝남" in adopt and 'data-kind="adopt"' in adopt and 'data-kind="recheck"' not in adopt
+    # 채택: the card leaves, the decision is listed with one button to change it, and the labels carry the check
+    board.add_decision(paths.work_root, "adopt", "opsy")
+    state = ops.gather(paths)
+    zones = ops.zones(state, live=True)
+    assert zones["decide-adopt"] == "" and "보류로 바꾸기" in zones["decide-decided"]
+    assert 'data-kind="hold"' in zones["decide-decided"] and "5/5 · 평균 -10.0%" in zones["decide-decided"]
+    assert state["by_name"]["opsy"]["outcome"]["text"] == "채택 · 교차검증 -10.0%"
+    assert "채택함 · 채택 권장" in zones["progress-cv"] and "채택 1건" in zones["decide-history"]
+    assert "보류로 바꾸기" not in ops.zones(state, live=False)["decide-decided"]  # view-only: no button
+    # the report confirmed: its body folds, a proposal that cannot go in is one line, the adoption opened the other
+    board.add_decision(paths.work_root, "report", "report:t1")
+    state = ops.gather(paths)
+    decide = ops.sections(state, live=True)["ops-decide"]
+    assert "o-repfold" in decide and 'data-key="prop-t1:cv"' in decide and 'data-prop="t1:pair"' in decide
+    assert ops.badges(state) == {"decide": {"n": 0, "hot": False}, "launch": {"n": 1, "hot": True}}
 
 
 def test_a_batch_leaves_out_only_the_study_it_cannot_queue(study_lab, tmp_path, monkeypatch):
