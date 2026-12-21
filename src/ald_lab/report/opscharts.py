@@ -168,7 +168,10 @@ def lanes(rows: list[dict[str, Any]], now: datetime, t0: datetime, t1: datetime,
     for opener, item in notes:  # labels over the now line, with a halo
         out.append(opener + item + "</g>")
     now_word = f"지금 {now:%m-%d %H:%M}" if t0 <= now <= t1 else ""
-    empty_word = f"{empty_from:%H:%M}부터 대기열 비어 있음" if empty_from is not None and empty_from < t1 else ""
+    empty_word = ""
+    if empty_from is not None and empty_from < t1:  # the date too when it is not today: "19:40" next to "지금 12-21" read as today
+        when = f"{empty_from:%H:%M}" if empty_from.date() == now.date() else f"{empty_from:%m-%d %H:%M}"
+        empty_word = f"{when}부터 대기열 비어 있음"
     spans = []  # (left, right) of the labels drawn on the top line
     if empty_word:
         xw = x(max(empty_from, t0))

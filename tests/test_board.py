@@ -256,6 +256,8 @@ def test_charts_merge_touching_blocks_and_keep_top_labels_apart():
                                      "state": "running"}]}
     svg = oc.lanes([row], now, now - timedelta(days=6), now + timedelta(days=1), empty_from=now + timedelta(hours=1))
     assert "지금 12-20 00:40 · 01:40부터 대기열 비어 있음" in svg  # close together: one label, not two on top of each other
+    svg = oc.lanes([row], now, now - timedelta(days=6), now + timedelta(days=2), empty_from=now + timedelta(hours=25))
+    assert "12-21 01:40부터 대기열 비어 있음" in svg  # another day: the date too, not a bare time read as today
 
 
 def test_older_searches_and_their_verdicts():
