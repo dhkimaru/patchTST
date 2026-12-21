@@ -148,7 +148,7 @@ def zone(name: str, html: str, tag: str = "div", cls: str = "") -> str:
 def gather(paths: Any, *, ledger: pd.DataFrame | None = None, now: datetime | None = None,
            reports: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Everything the screens show, read once: studies with their outcomes, the queue in run order with expected
-    times, every request, decisions and notes, Claude's reports and the page settings."""
+    times, every request, decisions and notes, the experiment-end reports and the page settings."""
 
     from .. import hpo
     from ..launch import list_requests, worker_running
@@ -623,9 +623,9 @@ def proposal_actions(report: dict[str, Any], state: dict[str, Any], *, compact: 
     else:
         main = ""
     note = "" if compact else btn("의견만 남기기", "note", data={"target": f"report:{rid}"},
-                                  title="아래 의견 칸의 글을 Claude에게 남깁니다 (대기열은 그대로)")
+                                  title="아래 의견 칸의 글을 남깁니다 (대기열은 그대로)")
     tail = ("GPU는 위쪽 '새 실험 GPU'를 따름" if compact else
-            "넣은 뒤 10초 안에 되돌리기 · 남긴 의견은 Claude가 다음 대화에서 읽음")
+            "넣은 뒤 10초 안에 되돌리기 · 남긴 의견은 다음 보고와 제안에 반영")
     done = f'<span class="o-sub">{_e(_confirm_text(confirmed))}</span>' if confirmed else ""
     return f'<div class="o-acts">{main}{note}<span class="o-sub o-live">{_e(tail)}</span>{done}</div>' + _skipped(confirmed)
 
@@ -660,7 +660,7 @@ def report_card(report: dict[str, Any], state: dict[str, Any], live: bool) -> st
     head = _e(report["title"])
     sub = " · ".join(_e(x) for x in (report["author"], report["date"], report["scope"]) if x)
     memo = (f'<textarea class="o-memo o-live" data-memo="report:{_e(rid)}" rows="2" '
-            'placeholder="Claude에게 남길 의견 (선택) · 예: APC 사이클 전용은 이번에 빼고 진행"></textarea>')
+            'placeholder="의견 (선택) · 예: APC 사이클 전용은 이번에 빼고 진행"></textarea>')
     body = (report_body(report) + '<h4 class="o-ph">다음 실험 제안</h4>'
             + zone("decide-props", proposal_rows(report, state, live))
             + (memo + zone("decide-acts", proposal_actions(report, state)) if live else ""))
@@ -762,7 +762,7 @@ def settings_diff(view: dict[str, Any]) -> tuple[list[tuple[str, Any, Any]], lis
 
 
 def adoption_opinions(view: dict[str, Any], state: dict[str, Any]) -> tuple[list[str], bool]:
-    """Claude's opinion on a study from the newest report that has one, else a summary of the numbers."""
+    """The review opinion on a study from the newest report that has one, else a summary of the numbers."""
 
     for report in state["reports"]:
         if report["opinions"].get(view["name"]):
@@ -790,7 +790,7 @@ def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> st
     chip = st("good" if summary["adopt"] else "warn",
               f"{'채택 권장' if summary['adopt'] else '보류 권장'} · {summary['wins']} / 5 묶음")
     opinions, auto = adoption_opinions(view, state)
-    who = "숫자 요약 (Claude 의견은 다음 보고에서)" if auto else "Claude 의견"
+    who = "숫자 요약 (검토 의견은 다음 보고에서)" if auto else "검토 의견"
     folds = (view.get("cv") or {}).get("folds") or []
     unit = view.get("unit") or ""
     metric = {"mae_cycle": "사이클 안 MAE", "mae_other": "사이클 밖 MAE"}.get(view.get("objective"), "MAE")
@@ -821,10 +821,10 @@ def adoption_card(view: dict[str, Any], state: dict[str, Any], live: bool) -> st
         after = ("<ol><li>결정 기록에 남습니다. 마음이 바뀌면 보류를 누르면 됩니다.</li>"
                  "<li>'채택 뒤'로 표시된 제안(0.5초 조합 다시 계산 등)과 이 탐색의 설정 전파 · 신호 묶음 빼기가 "
                  "넣을 수 있게 바뀝니다.</li>"
-                 "<li>다음 단계(공정 조건 탐색) 설정은 Claude가 이 설정에서 시작하도록 만듭니다.</li></ol>")
+                 "<li>다음 단계(공정 조건 탐색)는 이 설정에서 시작합니다.</li></ol>")
     name = view["name"]
     memo = (f'<textarea class="o-memo o-live" data-memo="study:{_e(name)}" rows="2" '
-            'placeholder="의견 (선택) · 보류나 다시 확인을 고를 때 이유를 적어 두면 Claude가 다음 제안에 반영"></textarea>')
+            'placeholder="의견 (선택) · 보류나 다시 확인을 고를 때 이유를 적어 두면 다음 제안에 반영"></textarea>')
     again = rechecked(view)
     acts = ('<div class="o-acts">'
             + btn("채택", "decide", cls="pri", data={"kind": "adopt", "target": name}, ic="tick")
@@ -926,13 +926,13 @@ def z_notes(state: dict[str, Any]) -> str:
         items.append(f'<li><time>{when:%m-%d}</time><span><b>{_e(where)}</b> <span class="o-sub">{_e(word)}</span>'
                      f"<br>{_e(e['text'])}</span></li>" if when else "")
     body = f'<ul class="o-hist">{"".join(items)}</ul>' if items else '<p class="o-empty">아직 없음</p>'
-    return card("남긴 의견", body, sub="화면에서 남긴 의견은 Claude가 다음 대화를 시작할 때 읽고 답합니다")
+    return card("남긴 의견", body, sub="화면에서 남긴 의견은 다음 보고와 제안에 반영됩니다")
 
 
 def decide_screen(state: dict[str, Any], zones: dict[str, str], live: bool) -> str:
     report = latest_report(state)
     main = (report_card(report, state, live) if report else
-            card("실험 종료 보고", '<p class="o-empty">아직 보고서가 없습니다. 실험이 끝나면 Claude가 보고서와 다음 실험 제안을 올립니다.</p>'))
+            card("실험 종료 보고", '<p class="o-empty">아직 보고서가 없습니다. 실험이 끝나면 보고서와 다음 실험 제안이 올라옵니다.</p>'))
     rail = zone("decide-wait", zones["decide-wait"]) + zone("decide-history", zones["decide-history"]) + zone(
         "decide-notes", zones["decide-notes"])
     return ('<p class="o-h1sub">같이 논의하고 채택할 것만 모은 곳 · 글이 길어도 근거를 다 보여 주고, 버튼은 한 번만 누르면 됨 '
@@ -1030,8 +1030,8 @@ def _group_key(item: dict[str, Any]) -> tuple[Any, ...]:
 def z_launch_props(state: dict[str, Any], live: bool) -> str:
     report = latest_report(state)
     if not report:
-        return card("Claude 제안", '<p class="o-empty">제안이 없습니다. 실험이 끝나면 Claude가 보고서와 함께 올립니다.</p>')
-    return card(f'Claude 제안 <span class="o-cnt">{_e(report["title"])}에서</span>',
+        return card("다음 실험 제안", '<p class="o-empty">제안이 없습니다. 실험이 끝나면 실험 종료 보고와 함께 올라옵니다.</p>')
+    return card(f'다음 실험 제안 <span class="o-cnt">{_e(report["title"])}에서</span>',
                 proposal_rows(report, state, live) + (proposal_actions(report, state, compact=True) if live else ""),
                 sub='근거와 예상 시간을 읽고 체크한 것만 넣음 · 보고서 원문은 "결정할 일"', right=report_chip(state, report))
 
@@ -1661,7 +1661,7 @@ document.addEventListener('click',ev=>{
       const n=(r&&r.ids||[]).length,skip=skipText(r,'건');
       done(r,n?'제안 '+r.done.length+'건을 넣었습니다 · 요청 '+n+'건'+skip:'확인했다고 남겼습니다'+skip,{ids:(r&&r.ids)||[],withdraw:'report:'+rep});});}
   else if(a==='note'){const t=memo(b.dataset.target);if(!t){toast('의견 칸에 글을 먼저 적어 주세요',null,true);return;}
-    post('/api/note',{target:b.dataset.target,text:t}).then(r=>{if(r&&!r.error)clearMemo(b.dataset.target);done(r,'의견을 남겼습니다. Claude가 다음 대화에서 읽습니다');});}
+    post('/api/note',{target:b.dataset.target,text:t}).then(r=>{if(r&&!r.error)clearMemo(b.dataset.target);done(r,'의견을 남겼습니다. 다음 보고와 제안에 반영됩니다');});}
   else if(a==='decide'){const k=b.dataset.kind,t=b.dataset.target;b.disabled=true;
     post('/api/decide',{kind:k,target:t,text:memo('study:'+t),undo:true}).then(r=>{b.disabled=false;if(r&&!r.error)clearMemo('study:'+t);
       done(r,WORD[k]+((r&&r.ids&&r.ids.length)?' · 요청 '+r.ids.length+'건':''),{ids:(r&&r.ids)||[],withdraw:t});});}

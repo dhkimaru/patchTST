@@ -89,5 +89,5 @@ PatchTST를 먼저 충분히 탐색해 모든 대상에 쓰고, 기준선을 확
 - LightGBM과의 차이는 판정 표에 참고로만 나오고 판정에는 쓰지 않는다.
 - 2 · 3단계는 터미널에서 `ald-queue stage2 --task forecast`처럼 대기열에 넣는다 ([`TRAINING.md`](TRAINING.md) 8장).
 - 실험 운영 화면(`report/ops.py`, 그림은 `report/opscharts.py`)은 탐색 현황(`hpo.studies_status`), 대기열, 결정 기록
-  (`work/lab/decisions.jsonl`), Claude의 실험 종료 보고(`configs/plan/reports/*.yaml`)를 `board.py`로 읽어 그린다.
+  (`work/lab/decisions.jsonl`), 실험 종료 보고(`configs/plan/reports/*.yaml`)를 `board.py`로 읽어 그린다.
   넣기는 한 번 클릭과 10초 되돌리기(`launch.undo`, 요청의 `not_before`), 결정은 `POST /api/decide`.

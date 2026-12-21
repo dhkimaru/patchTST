@@ -3,8 +3,8 @@
 ``ald-lab-server`` (``scripts/lab.sh``) serves the same page ``ald-report`` writes, rebuilt in the background
 whenever an experiment finishes, plus a small JSON API the screens use: the screens' live parts (``/api/ops``),
 plan a request (job count, time estimate, YAML), queue it with a 10 s undo window, reorder or take requests out,
-decide on a study (채택 · 보류 · 다시 확인), queue the proposals of an experiment-end report and leave notes for
-Claude (``/api/decisions`` returns them). Training itself runs in the queue worker (:mod:`ald_lab.launch`), never
+decide on a study (채택 · 보류 · 다시 확인), queue the proposals of an experiment-end report and leave notes
+(``/api/decisions`` returns them). Training itself runs in the queue worker (:mod:`ald_lab.launch`), never
 in this process. Standard library only.
 
 It listens on 127.0.0.1 by default (reach it through an SSH tunnel); ``ALD_LAB_HOST=0.0.0.0`` opens it to the

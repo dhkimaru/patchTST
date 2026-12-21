@@ -4,9 +4,9 @@ The report's operation screens (:mod:`ald_lab.report.ops`) read everything throu
 
 - the page-wide setting for new requests (``work/lab/settings.json``: which GPUs),
 - decisions and memos made on the page (``work/lab/decisions.jsonl``): adoptions, holds, re-checks, confirmed
-  experiment-end reports and notes for Claude; the lab server returns them at ``GET /api/decisions`` so the next
-  conversation starts from them,
-- Claude's experiment-end reports with their proposals (``configs/plan/reports/*.yaml``): each proposal knows how to
+  experiment-end reports and notes; the lab server returns them at ``GET /api/decisions`` so the next report
+  starts from them,
+- the experiment-end reports with their proposals (``configs/plan/reports/*.yaml``): each proposal knows how to
   queue itself and whether it already is,
 - one outcome per study (확정, 판단 불가, 개선 없음, …), each study's schedule from the queue requests, the 0.5 s
   pair estimate per signal, the cross-validation grid and the forecasting progress line.
@@ -159,7 +159,7 @@ def confirmed_reports(log: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def notes(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Notes for Claude and the memos that came with decisions, newest first."""
+    """Notes left on the page and the memos that came with decisions, newest first."""
 
     return [e for e in reversed(live_entries(log)) if e.get("text")]
 
@@ -213,7 +213,7 @@ def load_report(path: Path) -> dict[str, Any]:
                              "bullets": _as_list(sec.get("bullets")), "chart": sec.get("chart")})
     opinions = {str(k): _as_list(v) for k, v in (doc.get("opinions") or {}).items()}
     return {"id": str(doc.get("id") or path.stem), "date": str(doc.get("date") or ""), "title": str(doc.get("title") or path.stem),
-            "scope": str(doc.get("scope") or ""), "author": str(doc.get("author") or "Claude"), "sections": sections,
+            "scope": str(doc.get("scope") or ""), "author": str(doc.get("author") or ""), "sections": sections,
             "proposals": proposals, "opinions": opinions, "problems": problems, "file": path.name}
 
 

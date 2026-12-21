@@ -29,7 +29,7 @@ REPORT = {
         {"id": "pair", "title": "0.5초 조합 다시 계산", "why": "채택한 설정으로", "after": "adopt", "hours": 1,
          "action": {"kind": "experiments", "names": ["synthetic"]}},
     ],
-    "opinions": {"opsy": ["Claude 의견 한 줄"]},
+    "opinions": {"opsy": ["검토 의견 한 줄"]},
 }
 
 
@@ -75,13 +75,14 @@ def test_screens_follow_the_study_and_the_report(study_lab, monkeypatch):
     assert ops.badges(state) == {"decide": {"n": 1, "hot": True}, "launch": {"n": 1, "hot": True}}
     quiet = "".join(ops.sections(state, live=False).values())
     assert 'data-act="props"' not in quiet and "<textarea" not in quiet  # view-only: nothing to type or confirm
-    # five folds in: the study waits for 채택 or 보류, with Claude's opinion and the settings that change
+    assert "Claude" not in page + quiet + ops.OPS_JS  # the screens name no assistant (user request 12-21)
+    # five folds in: the study waits for 채택 or 보류, with the review opinion and the settings that change
     folds = [{"fold": f"cv{i}", "current": 1.0, "best": 0.9, "change_pct": -10.0} for i in range(1, 6)]
     monkeypatch.setattr(hpo, "cv_results", lambda spec, paths_: {"metric": "mae", "folds": folds, "verdict": "채택 권장"})
     hpo._STATUS_CACHE.clear()
     state = ops.gather(paths)
     adopt = ops.zones(state, live=True)["decide-adopt"]
-    assert "채택 판단 · " in adopt and "Claude 의견 한 줄" in adopt and 'data-kind="recheck"' in adopt
+    assert "채택 판단 · " in adopt and "검토 의견 한 줄" in adopt and 'data-kind="recheck"' in adopt
     assert "채택 권장 · 5 / 5 묶음" in adopt and "지금 설정과 같습니다" in adopt  # the best trial is the record's setting
     assert ops.badges(state)["decide"]["n"] == 2
     # 다시 확인 chosen and its requests ended (none queued here): asked again, without a second 다시 확인
@@ -150,7 +151,7 @@ def test_operation_api(study_lab, monkeypatch):
         _http(port, "/api/decide", {"kind": "withdraw", "target": "report:t1"})
         assert _http(port, "/api/decisions")["reports"][0]["confirmed"] is None
         assert "error" in _http(port, "/api/proposals/queue", {"report": "t1", "ids": ["nope"]})
-        # decisions on a study, notes for Claude
+        # decisions on a study, notes
         assert _http(port, "/api/decide", {"kind": "adopt", "target": "opsy", "text": "채택 이유"})["entry"]["kind"] == "adopt"
         assert ops.gather(paths)["by_name"]["opsy"]["outcome"]["text"].startswith("채택")
         assert "error" in _http(port, "/api/decide", {"kind": "adopt", "target": "nothing"})
