@@ -816,9 +816,112 @@ def test_plan_inputs_give_the_forecast_the_recipe_plan(lab, tmp_path):
 
     from ald_lab.training.export import PACKAGE_FILES
 
-    assert "schedule.json" in PACKAGE_FILES
+    assert "schedule.json" in PACKAGE_FILES and "analog.npz" in PACKAGE_FILES
     with pytest.raises(ValueError, match="forecasts only"):
         from ald_lab.training.runner import job_settings
 
         job_settings(load_experiment(_config(tmp_path, split_path, name="vsplan", task="virtual_sensor")),
                      {"plan": True}, "patchtst", 4)
+
+
+def test_long_horizon_baselines_keep_the_deviation_and_complete_the_trajectory(lab, tmp_path):
+    """장기 예측 L0: 레시피 + 지금 편차 유지 (offset) and 궤적 완성 (analog) train on the train runs, score the
+    step-change split and the p90 per horizon, never read the run's future (plan timing), and survive the final test."""
+    from ald_lab.models.classic import CLASSIC_REGISTRY, StepSchedule, distinct_runs
+    from ald_lab.training.config import ConfigError
+    from ald_lab.training.runner import (
+        DataCache,
+        load_predictor,
+        predict_job,
+        window_set_for_job,
+    )
+
+    paths, split_path = lab
+    split = load_split(split_path)
+    bundle = build_bundle(paths, split, "train", sample_seconds=1.0, columns=["VG11", "TempAct_C"])
+    plan = StepSchedule(cap=1200).fit(bundle)
+    key, pos = np.asarray(bundle.step_key[:300]), np.asarray(bundle.step_pos[:300])
+    ahead = np.array([0, 2, 8, 30])
+    keys, at = plan.future(key, pos, ahead)
+    stays = plan.stays(key, pos, ahead)
+    assert stays[:, 0].all() and not stays[:, -1].all()
+    assert (keys[stays] == np.broadcast_to(key[:, None], keys.shape)[stays]).all()
+    assert (at[stays] == np.minimum(pos[:, None] + ahead[None, :], 1200)[stays]).all()
+    # one neighbour per run, nearest first, padded when fewer runs are near
+    picked = distinct_runs(np.array([[5, 6, 7, 8]]), np.array([0, 0, 0, 0, 0, 1, 1, 2, 2]), 3)
+    assert picked.tolist() == [[5, 7, -1]]
+
+    l0_models = ["template", "schedule", {"name": "offset", "label": "offset_plan", "params": {"timing": "plan"}},
+                 {"name": "offset", "label": "offset_actual", "params": {"timing": "actual"}},
+                 {"name": "analog", "params": {"k": 2}}]
+    config = _config(tmp_path, split_path, name="l0", study="long_l0",
+                     window={"context_seconds": 16, "horizons_seconds": [2, 8, 30]}, models=l0_models)
+    exp_dir = run_experiment(config, paths, devices=["cpu"])
+    results = pd.read_csv(exp_dir / "results.csv")
+    assert (results["status"] == "ok").all(), results.get("error")
+    assert {"offset_plan", "offset_actual", "analog"} <= set(results["label"])
+    job = exp_dir / results.loc[results["label"] == "analog", "job_dir"].iloc[0]
+    assert (job / "analog.npz").is_file() and (job / "schedule.json").is_file() and (job / "template.parquet").is_file()
+    doc = json.loads((job / "metrics_validation.json").read_text())
+    metrics = doc["metrics"]
+    assert set(metrics["by_horizon_step"]) == {"2s", "8s", "30s"} and set(metrics["p90_by_horizon"]) == {"2s", "8s", "30s"}
+    far = metrics["by_horizon_step"]["30s"]
+    assert 0 < far["changed_share"] <= 1 and far["changed"] is not None
+    assert far["changed_share"] >= metrics["by_horizon_step"]["2s"]["changed_share"]
+    assert len(doc["training"]["alpha"]) == 3 and doc["training"]["memory_runs"] == 3
+    offset = json.loads((exp_dir / results.loc[results["label"] == "offset_plan", "job_dir"].iloc[0]
+                         / "metrics_validation.json").read_text())["training"]
+    assert np.asarray(offset["weights"]).shape == (3, 2, 2) and offset["timing"] == "plan"
+    # the progress screen's 장기 예측 card reads these from the run's ledger and per-job files
+    from ald_lab import board
+    from ald_lab.ledger import collect_ledger
+
+    data = board.long_rows(collect_ledger(paths.work_root), experiment="l0")
+    vg = data["targets"][0]
+    assert data["horizons"] == [2, 8, 30] and vg["target"] == "VG11" and vg["unit"] == "Torr"
+    assert vg["methods"]["schedule"]["index"][30] == pytest.approx(100.0)
+    assert vg["methods"]["analog"]["detail"][30]["changed_share"] == pytest.approx(far["changed_share"])
+    assert vg["best"][30] in {"schedule", "offset_plan", "analog"}
+
+    # the final test's path (and a package's) reloads the memory and reproduces the validation predictions
+    from ald_lab.data.columns import load_column_dictionary
+    from ald_lab.training.prepare import usable_columns
+    from ald_lab.training.windows import Scaler
+
+    val = build_bundle(paths, split, "validation", sample_seconds=1.0, columns=usable_columns(load_column_dictionary()[0]))
+    jdoc, model = load_predictor(job, "cpu")
+    ws = window_set_for_job(jdoc, val, "cpu")
+    again = predict_job(job, jdoc, model, ws, val, load_experiment(exp_dir / "experiment.yaml"))
+    scaler = Scaler.from_dict(jdoc["scaler"])
+    again = scaler.inverse(again, [scaler.columns.index("VG11")])
+    saved = pd.read_parquet(job / "predictions_val.parquet")
+    assert np.allclose(again[:, 2, 0], saved["pred_30s"].to_numpy(), atol=1e-4)
+    test = run_final_test(exp_dir, paths, device="cpu", scope="all")
+    assert {"offset", "analog"} <= set(test["model"])
+
+    # no future reading: scrambling everything after a window's last row (signals, recipe mean, steps) changes nothing
+    cfg = load_experiment(config)
+    cache = DataCache(cfg, paths, split, "cpu")
+    data = cache.target_data("VG11", "default", cfg)
+    data.attach_schedule(cache.train_bundle, cache.val_bundle)
+    ctx = {"seed": 0, "n_jobs": 1, "target_channels": data.target_channels}
+    fitted = []
+    for name, params in (("offset", {"timing": "plan"}), ("analog", {"k": 2})):
+        m = CLASSIC_REGISTRY[name](params)
+        m.fit(data.train, data.val, ctx)
+        fitted.append(m)
+    i = np.array([len(data.val) // 2])
+    before = [m.predict(data.val, i, ctx) for m in fitted]
+    e = int(data.val.ends_np[i[0]])
+    ws = data.val
+    ws.x[e + 1:] = torch.randn_like(ws.x[e + 1:]) * 5
+    ws.y[e + 1:] = torch.randn_like(ws.y[e + 1:]) * 5
+    ws.template = np.array(ws.template, copy=True)
+    ws.template[e + 1:] = 9.0
+    ws.step_key, ws.step_pos = np.array(ws.step_key, copy=True), np.array(ws.step_pos, copy=True)
+    ws.step_key[e + 1:], ws.step_pos[e + 1:] = 4242, 7
+    for m, b in zip(fitted, before, strict=True):
+        assert np.allclose(m.predict(ws, i, ctx), b, atol=1e-5), m.name
+    with pytest.raises(ConfigError, match="virtual sensors"):
+        load_experiment(_config(tmp_path, split_path, name="vs_offset", task="virtual_sensor", targets=["TempAct_C"],
+                                window={"context_seconds": 1}, models=["template", "offset"]))

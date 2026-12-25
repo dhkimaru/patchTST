@@ -580,3 +580,58 @@ def fcx_grid(rows: list[dict[str, Any]], words: dict[str, str], *, width: int = 
                        f'height="{ch}" rx="3"/>'
                        + txt(cx, y + ch / 2 + 4, word, "o-b" if state in ("better", "worse") else "o-m", "middle") + "</g>")
     return _svg(width, top + len(rows) * pitch + 2, out, "미래값 예측 방식별 오차 변화")
+
+
+def distance_words(seconds: float) -> str:
+    """A forecast distance as people say it: 60 → "1분", 90 → "90초"."""
+
+    seconds = float(seconds)
+    return f"{seconds / 60:g}분" if seconds >= 60 and seconds % 60 == 0 else f"{seconds:g}초"
+
+
+def distance_lines(panel: dict[str, Any], horizons: list[int], methods: tuple[tuple[str, str, str, bool], ...], *,
+                   reference_words: str, axis_labels: bool, width: int = 276, height: int = 176, top_value: float = 160.0
+                   ) -> str:
+    """장기 예측 L0, one target: each method's error at each distance with the reference (레시피 일정 평균) = 100 at
+    every distance, lines over the distances (evenly spaced, so 1 · 5 · 10 · 30 min read as steps, not as time).
+    Dashed lines know the future step times (references). A point above ``top_value`` sits on the top edge, hollow;
+    hovering a point shows the error in the target's unit."""
+
+    left, right, top, bottom = (30 if axis_labels else 10), 10, 10, 24
+    plot_w, plot_h = width - left - right, height - top - bottom
+    n = max(1, len(horizons) - 1)
+
+    def x(i: int) -> float:
+        return left + (i / n if len(horizons) > 1 else 0.5) * plot_w
+
+    def y(v: float) -> float:
+        return top + (top_value - min(max(v, 0.0), top_value)) / top_value * plot_h
+
+    out = []
+    for v in (0, 50, 100, 150):
+        if v > top_value:
+            continue
+        cls = "o-axis" if v == 0 else ("o-ref100" if v == 100 else "o-grid")
+        out.append(f'<line class="{cls}" x1="{left}" x2="{width - right}" y1="{y(v):.1f}" y2="{y(v):.1f}"/>')
+        if axis_labels:
+            out.append(txt(left - 5, y(v) + 3.5, v, "o-m o-s9", "end"))
+    for i, h in enumerate(horizons):
+        out.append(txt(x(i), height - 8, distance_words(h), "o-m", "middle"))
+    unit = panel.get("unit") or "단위 미확인"
+    ref = (panel["methods"].get("schedule") or {}).get("mae") or {}
+    for label, words, cls, _ in methods:
+        m = panel["methods"].get(label)
+        if not m or not m.get("index"):
+            continue
+        pts = [(i, m["index"][h], h) for i, h in enumerate(horizons) if h in m["index"]]
+        d = " ".join(f"{'M' if j == 0 else 'L'}{x(i):.1f},{y(v):.1f}" for j, (i, v, _) in enumerate(pts))
+        out.append(f'<path class="o-lm {cls}" d="{d}"/>')
+        for i, v, h in pts:
+            over = v > top_value
+            tip = f"{words} · {distance_words(h)} 뒤: MAE {m['mae'][h]:.4g} {unit}"
+            if ref.get(h):
+                tip += f" ({reference_words} {ref[h]:.4g}의 {v:.0f}%)"
+            out.append(f'<g><title>{_e(tip)}</title><circle class="o-lmpt {cls}{" o-lmover" if over else ""}" '
+                       f'cx="{x(i):.1f}" cy="{y(v):.1f}" r="4"/></g>')
+    return _svg(width, height, out, f"{panel.get('target', '')} 거리별 오차")
+

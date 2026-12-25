@@ -170,6 +170,18 @@ def test_operation_api(study_lab, monkeypatch):
         # decisions on a study, notes
         assert _http(port, "/api/decide", {"kind": "adopt", "target": "opsy", "text": "채택 이유"})["entry"]["kind"] == "adopt"
         assert ops.gather(paths)["by_name"]["opsy"]["outcome"]["text"].startswith("채택")
+        # an experiment proposal keeps the report's hours, so the queue's timetable goes on past it
+        from datetime import datetime
+
+        from ald_lab import hpo
+
+        out = _http(port, "/api/proposals/queue", {"report": "t1", "ids": ["pair"], "undo": True})
+        assert [d["id"] for d in out["done"]] == ["pair"], out["skipped"]
+        queued = launch.list_requests(paths.work_root)
+        assert [(q["estimate_minutes"], q["estimate_note"]) for q in queued] == [(60.0, "보고서 제안의 예상 시간")]
+        plan = hpo.queue_plan([], queued, datetime.now())
+        assert plan[0]["basis"] == "보고서 제안의 예상 시간" and plan[0]["end_at"]
+        assert sorted(_http(port, "/api/undo", {"ids": out["ids"]})["undone"]) == sorted(out["ids"])
         assert "error" in _http(port, "/api/decide", {"kind": "adopt", "target": "nothing"})
         assert "error" in _http(port, "/api/note", {"target": "opsy", "text": ""})
         assert _http(port, "/api/note", {"target": "opsy", "text": "window 길게"})["entry"]["kind"] == "note"

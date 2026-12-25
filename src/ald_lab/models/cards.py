@@ -38,6 +38,16 @@ MODEL_CARDS = {
                  "what": "레시피 평균과 같지만, 예측 시점의 step을 지금 step과 학습 run의 보통 step 길이 · 순서로 추정한다.",
                  "good": "미래 step 시각을 trace에서 읽지 않으므로 장기 예측에서 공정한 레시피 기준이 된다.",
                  "bad": "조건을 기다리는 step처럼 길이가 바뀌는 step 뒤로는 일정이 어긋난다."},
+    "offset": {"name": "편차 유지", "family": "기준선",
+               "what": "예측 시점의 레시피 평균에 지금 값이 레시피 평균에서 벗어난 만큼(마지막 값 · window 평균)을 더한다. "
+                       "얼마나 남길지는 예측 거리마다 학습 run으로 정한다.",
+               "good": "run마다 다른 수준(장비 상태)이 오래 이어지는 신호에서 레시피 평균보다 낫다. 학습이 몇 초면 끝난다.",
+               "bad": "step 시각은 레시피 일정 평균과 같은 추정이라, 길이가 바뀌는 step 뒤로는 똑같이 어긋난다."},
+    "analog": {"name": "궤적 완성", "family": "기준선",
+               "what": "학습 run에서 같은 step · 비슷한 위치 · 비슷한 편차 · 비슷한 run 경과 시간이던 순간을 run마다 하나씩 "
+                       "16개 찾아, 그 뒤에 실제로 일어난 값의 중앙값을 쓴다.",
+               "good": "step 길이가 run마다 다른 것을 그대로 담아, 먼 거리에서 일정 하나만 쓰는 기준선보다 덜 어긋난다.",
+               "bad": "학습 run에 없던 상황은 모르고, 가까운 거리에서는 지금 값을 직접 쓰는 방법보다 거칠다."},
     "mean": {"name": "학습 평균", "family": "기준선",
              "what": "학습 run 값의 평균을 모든 run에 쓴다.",
              "good": "가장 단순한 비교 기준.", "bad": "run 사이 차이를 전혀 설명하지 못한다."},
@@ -69,6 +79,10 @@ MODEL_CARDS = {
             "what": "순환 신경망: 시간 순서대로 상태를 갱신하며 읽는다.",
             "good": "순서 정보를 자연스럽게 다룬다.", "bad": "긴 window에서 느리고, 먼 과거 정보를 잃기 쉽다."},
 }
+
+
+# Models that learn nothing from the input signals (or only a few weights): never "the best model" of a target.
+BASELINE_MODELS = tuple(name for name, card in MODEL_CARDS.items() if card["family"] == "기준선")
 
 
 def model_card(name: str) -> dict[str, str]:

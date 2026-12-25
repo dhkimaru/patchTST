@@ -23,6 +23,14 @@ LIGHTGBM = {
 # Ridge on window features: the strength is chosen on validation among these.
 RIDGE_ALPHAS = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)
 
+# Long-horizon baselines (장기 예측 L0). ``offset``: recipe mean where the run will be + the current deviation, its
+# weights fitted per horizon on the train windows. ``timing``: plan (the train runs' step plan) | actual (the step that
+# really runs then, a reference that knows the future step timing).
+OFFSET = {"timing": "plan", "max_train_windows": 300_000}
+# ``analog`` (궤적 완성): the k most similar moments of the train runs (same step, one per run) and what followed them.
+# Distance units: ``pos_seconds`` of position in the step, one spread of the deviation, ``run_minutes`` of run time.
+ANALOG = {"k": 16, "pos_seconds": 2.0, "run_minutes": 30.0, "max_memory": 1_000_000, "max_fit_windows": 100_000}
+
 # Run-level thickness models (about 60 runs, so small trees).
 VM_LIGHTGBM = {"n_estimators": 300, "learning_rate": 0.03, "num_leaves": 7, "min_child_samples": 5}
 VM_RIDGE_ALPHAS = "10^-2 ~ 10^5 (29개, run 교차검증으로 자동)"

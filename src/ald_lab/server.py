@@ -841,6 +841,11 @@ class Lab:
                     new = [r["id"] for r in launch.submit_docs(
                         self.paths.work_root, docs, gpus=gpus, report=True, data_root=self.paths.data_root,
                         source="dashboard", hold_seconds=hold)]
+                    if state.get("minutes") and new:  # the report's hours: the queue's timetable goes on past it
+                        for rid_new in new:
+                            launch.update_request(launch.queue_dir(self.paths.work_root) / rid_new,
+                                                  estimate_minutes=round(float(state["minutes"]) / len(new), 2),
+                                                  estimate_note="보고서 제안의 예상 시간")
             except (launch.LaunchError, hpo.StudyError, ValueError) as exc:
                 skipped.append(f"{p['title']}: {exc}")
                 continue

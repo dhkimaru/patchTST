@@ -582,6 +582,64 @@ def z_fcx(state: dict[str, Any]) -> str:
     return card(f'{title} <span class="o-cnt">대상 {len(rows)}개</span>', body, sub=sub)
 
 
+def _long_cell(panel: dict[str, Any], h: int) -> str:
+    """The table cell of one target and distance: the most accurate method one could run then, its error against
+    레시피 일정 평균 (= 100), how often the step changed in between and the p90 error."""
+
+    label = (panel.get("best") or {}).get(h)
+    words = {lab: w for lab, w, _, _ in board.LONG_METHODS} | {board.LONG_REFERENCE: "레시피 일정 평균"}
+    m = panel["methods"].get(label) if label else None
+    if not m or h not in m["mae"]:
+        return "<td>-</td>"
+    index = m.get("index", {}).get(h)
+    detail = (m.get("detail") or {}).get(h) or {}
+    extra = []
+    if detail.get("changed_share") is not None:
+        extra.append(f"step 바뀜 {float(detail['changed_share']) * 100:.0f}%")
+    if detail.get("p90") is not None:
+        extra.append(f"p90 {float(detail['p90']):.3g}")
+    head = f"<b>{_e(words.get(label, label))}</b> {index:.0f}" if index is not None else f"<b>{_e(words.get(label, label))}</b>"
+    return (f'<td>{head} <span class="o-sub">MAE {m["mae"][h]:.3g}</span>'
+            + (f'<br><span class="o-sub">{_e(" · ".join(extra))}</span>' if extra else "") + "</td>")
+
+
+def z_long(state: dict[str, Any]) -> str:
+    """장기 예측 L0: per target, each baseline's error at 1 · 5 · 10 · 30 min against 레시피 일정 평균 (= 100)."""
+
+    data = board.long_rows(state.get("ledger"))
+    title = "장기 예측 L0 · 거리별 오차"
+    if not data or not data["targets"]:
+        queued = {q.get("status") for q in state.get("requests") or []
+                  if q.get("name") == board.LONG_EXPERIMENT and not q.get("undone")} & {"queued", "running"}
+        if queued:
+            chip = st("run", "진행 중") if "running" in queued else st("", "대기열에 있음")
+            return card(title, '<p class="o-empty">끝난 대상부터 1 · 5 · 10 · 30분 뒤 오차 그림이 생깁니다.</p>', sub=chip)
+        return card(title, '<p class="o-empty">장기 예측 L0 제안을 넣으면 대상마다 1 · 5 · 10 · 30분 뒤 오차 그림이 생깁니다 '
+                    "('결정할 일' 화면의 장기 예측 제안, CPU만 씀).</p>")
+    horizons = data["horizons"]
+    panels = []
+    for i, panel in enumerate(data["targets"]):
+        unit = panel.get("unit") or "단위 미확인"
+        svg = oc.distance_lines(panel, horizons, board.LONG_METHODS, reference_words="레시피 일정 평균",
+                                axis_labels=i % 4 == 0)
+        panels.append(f'<div class="o-sm"><b>{_e(board.short_target(panel["target"]))} '
+                      f'<span class="o-sub">{_e(unit)}</span></b>{svg}</div>')
+    head = "".join(f"<th>{_e(oc.distance_words(h))} 뒤</th>" for h in horizons)
+    rows = "".join(f'<tr><td>{_e(board.short_target(p["target"]))}<br><span class="o-sub">{_e(p.get("unit") or "단위 미확인")}'
+                   f'</span></td>{"".join(_long_cell(p, h) for h in horizons)}</tr>' for p in data["targets"])
+    table = (f'<details class="o-fold" data-key="long-table"><summary>거리마다 가장 나은 방법 (표, 미래 step 시각을 아는 '
+             f'참고는 빼고 · 숫자 = 레시피 일정 평균 대비 · MAE와 p90은 대상 칸의 단위)</summary><table class="o-tab"><thead><tr>'
+             f"<th>대상</th>{head}</tr></thead><tbody>{rows}</tbody></table></details>")
+    lines = [(f"o-lline {cls}", words + (" (참고)" if peeks else "")) for _, words, cls, peeks in board.LONG_METHODS]
+    body = (legend([("o-lline o-lm-sched", "레시피 일정 평균 = 100"), *lines]) + '<div class="o-lgrid">' + "".join(panels)
+            + "</div>" + table)
+    chip = st("run", "진행 중") if data["running"] else st("good", "끝남")
+    sub = (f"{chip} <span>세로 = 레시피 일정 평균을 100으로 둔 오차 (낮을수록 좋음) · 점선 = 미래 step 시각을 아는 참고 · "
+           "위쪽 끝 빈 점 = 160 넘음 · 모든 거리를 같은 시점들에서 잼 (30분 뒤가 run 안인 시점, 검증 run) · "
+           "점에 마우스를 올리면 MAE</span>")
+    return card(f'{title} <span class="o-cnt">대상 {len(data["targets"])}개</span>', body, sub=sub)
+
+
 def _card_title(view: dict[str, Any], group: tuple[str, ...]) -> str:
     name = board.short_target(view.get("target", ""))
     if view.get("replaced_by"):
@@ -635,7 +693,7 @@ def progress_screen(state: dict[str, Any], zones: dict[str, str]) -> str:
             + '<div class="o-row3">' + zone("progress-pairs", zones["progress-pairs"])
             + zone("progress-forecast", zones["progress-forecast"]) + zone("progress-cv", zones["progress-cv"]) + "</div>"
             + zone("progress-p1", zones["progress-p1"]) + zone("progress-fcx", zones["progress-fcx"])
-            + zone("progress-multiples", zones["progress-multiples"]))
+            + zone("progress-long", zones["progress-long"]) + zone("progress-multiples", zones["progress-multiples"]))
 
 
 # ----------------------------------------------------------------------------- 결정할 일
@@ -1652,7 +1710,7 @@ def zones(state: dict[str, Any], *, live: bool) -> dict[str, str]:
         "top-pill": running_pill(state),
         "progress-gantt": z_gantt(state), "progress-pairs": z_pairs(state), "progress-forecast": z_forecast(state),
         "progress-cv": z_cv(state), "progress-p1": z_p1(state), "progress-fcx": z_fcx(state),
-        "progress-multiples": z_multiples(state),
+        "progress-long": z_long(state), "progress-multiples": z_multiples(state),
         "decide-props": proposal_rows(report, state, live) if report else "",
         "decide-acts": proposal_actions(report, state) if report and live else "",
         "decide-chip": report_chip(state, report) if report else "",
@@ -1808,6 +1866,11 @@ ul.o-hist{list-style:none;margin:0;padding:0} .o-hist li{display:grid;grid-templ
   margin-bottom:8px;color:var(--text);text-decoration:none} .o-wait.on{border-color:color-mix(in srgb,var(--s1) 55%,transparent);box-shadow:inset 3px 0 0 var(--s1)}
 .o-wait b{font-size:13px;line-height:1.45} .o-wait .o-st{margin-top:2px}
 .o-smgrid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px}
+.o-lgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:8px}
+.o-lg i.o-lline{width:18px;height:0;border-radius:0;border-top:2px solid var(--muted);background:transparent;vertical-align:3px}
+.o-lg i.o-lm-sched{border-top-color:var(--axis)} .o-lg i.o-lm-off{border-top-color:var(--s1)}
+.o-lg i.o-lm-ana{border-top-color:var(--s2)} .o-lg i.o-lm-gbm{border-top-color:var(--s3)}
+.o-lg i.o-lm-tpl{border-top:2px dashed var(--text2)} .o-lg i.o-lm-ref{border-top-style:dashed}
 .o-smcap{grid-column:1/-1;font-size:12px;color:var(--text2);font-weight:600;margin:6px 0 -2px;display:flex;gap:8px;align-items:center}
 .o-smcap span{color:var(--muted);font-weight:400}
 .o-sm{border:1px solid var(--line);border-radius:9px;padding:8px 8px 4px;min-width:0} .o-sm.dim{opacity:.55}
@@ -1857,6 +1920,15 @@ i.o-dot.good{background:var(--good)} i.o-dot.warn{background:var(--warning)} i.o
 .ops-chart .o-curve{fill:none;stroke:var(--s1);stroke-width:1.6} .ops-chart .o-dot2{fill:var(--s2);stroke:var(--surface);stroke-width:1.2}
 .ops-chart .o-none{fill:var(--muted)} .ops-chart .o-zero{stroke:var(--text2)}
 .ops-chart .o-line{fill:none;stroke:var(--s1);stroke-width:2} .ops-chart .o-dash{stroke-dasharray:4 3}
+.ops-chart .o-lm{fill:none;stroke:var(--muted);stroke-width:2} .ops-chart .o-lmpt{fill:var(--muted);stroke:var(--surface);stroke-width:1.5}
+.ops-chart .o-lm.o-lm-off{stroke:var(--s1)} .ops-chart .o-lmpt.o-lm-off{fill:var(--s1)}
+.ops-chart .o-lm.o-lm-ana{stroke:var(--s2)} .ops-chart .o-lmpt.o-lm-ana{fill:var(--s2)}
+.ops-chart .o-lm.o-lm-gbm{stroke:var(--s3)} .ops-chart .o-lmpt.o-lm-gbm{fill:var(--s3)}
+.ops-chart .o-lm.o-lm-tpl{stroke:var(--text2);stroke-dasharray:4 3} .ops-chart .o-lmpt.o-lm-tpl{fill:var(--text2)}
+.ops-chart .o-lm.o-lm-ref{stroke-dasharray:4 3} .ops-chart .o-lmpt.o-lmover{fill:var(--surface);stroke-width:1.6}
+.ops-chart .o-lmpt.o-lmover.o-lm-keep{stroke:var(--muted)} .ops-chart .o-lmpt.o-lmover.o-lm-off{stroke:var(--s1)}
+.ops-chart .o-lmpt.o-lmover.o-lm-ana{stroke:var(--s2)} .ops-chart .o-lmpt.o-lmover.o-lm-gbm{stroke:var(--s3)}
+.ops-chart .o-lmpt.o-lmover.o-lm-tpl{stroke:var(--text2)}
 .ops-chart .o-hollow{fill:var(--surface);stroke:var(--s1);stroke-width:1.5} .ops-chart .o-pt{fill:var(--s1);stroke:var(--surface);stroke-width:1.5}
 .ops-chart .o-goodfill{fill:var(--good)} .ops-chart .o-nonefill{fill:var(--muted)}
 .ops-chart .o-cell{fill:none;stroke:var(--axis);stroke-width:1.2} .ops-chart .o-dashed{stroke-dasharray:3 2}
@@ -1864,7 +1936,7 @@ i.o-dot.good{background:var(--good)} i.o-dot.warn{background:var(--warning)} i.o
 .o-sm .ops-chart .o-halo{stroke:var(--surface)}
 html.o-offline .o-live{display:none!important}
 @media (max-width:1100px){.o-row3{grid-template-columns:1fr} .o-two,.o-two.wide,.o-split,.o-split2{grid-template-columns:1fr}
-  .o-smgrid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+  .o-smgrid{grid-template-columns:repeat(4,minmax(0,1fr))} .o-lgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.o-smgrid{grid-template-columns:repeat(2,minmax(0,1fr))} .o-card{padding:12px}
   .o-prop{grid-template-columns:24px 1fr} .o-prop .meta{grid-column:2;text-align:left} .o-prop .why{grid-column:2}}
 """

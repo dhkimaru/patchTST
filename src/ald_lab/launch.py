@@ -270,10 +270,10 @@ def build_config(base: dict[str, Any], *, targets: list[str], models: dict[str, 
             if search_trials:
                 entry["search"] = {"trials": int(search_trials), "seed": 0}
         entries.append(entry)
-    # A forecasting base that lists the recipe-mean baseline (e.g. longer horizons, where "keep the current value"
-    # is no longer a fair yardstick) keeps it next to the chosen models.
+    # A forecasting base that lists the recipe-mean baselines (e.g. longer horizons, where "keep the current value"
+    # is no longer a fair yardstick; 장기 예측 L0's offset and analog) keeps them next to the chosen models.
     kept = [m for m in doc.get("models") or [] if task == "forecast"
-            and (m if isinstance(m, str) else m.get("name")) in ("template", "schedule")]
+            and (m if isinstance(m, str) else m.get("name")) in ("template", "schedule", "offset", "analog")]
     doc["models"] = kept + entries
     return doc
 
@@ -1001,11 +1001,12 @@ def estimate_factor(requests: list[dict[str, Any]], *, last: int = 20, least: in
 
     Estimates count only the record's training time; loading the run data, the task baseline, evaluation and a new
     setting that trains slower come on top (12-20: three cross-validation checks took 1.2~1.8 times their estimate).
-    Estimates measured on the same setting (``estimate_wall``) already hold all of that and are left out."""
+    Estimates measured on the same setting (``estimate_wall``) already hold all of that and are left out, and so
+    are a report proposal's hours (``estimate_note``), which are not a record's training time."""
 
     done = sorted((q for q in requests if q.get("status") == "done" and not q.get("undone") and not q.get("smoke")
-                   and q.get("estimate_minutes") and not q.get("estimate_wall") and q.get("started")
-                   and q.get("finished")),
+                   and q.get("estimate_minutes") and not q.get("estimate_wall") and not q.get("estimate_note")
+                   and q.get("started") and q.get("finished")),
                   key=lambda q: str(q["finished"]), reverse=True)
     ratios: list[float] = []
     for q in done[:last]:

@@ -3,8 +3,10 @@ how long it takes, study outcomes, the queue's undo window, reordering and takin
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
+import pandas as pd
 import pytest
 
 from ald_lab import board, hpo, launch
@@ -66,6 +68,10 @@ def test_proposals_know_whether_and_how_long():
     assert not state["ok"] and state["status"] == "대기열에 있음 · 1개"
     assert board.proposal_state({"after": "adopt", "action": {"kind": "experiments", "names": ["x"]}, "hours": 1},
                                 ctx)["ok"]  # after any adoption
+    ctx = board.proposal_context(views, [{"id": "q2", "name": "x", "status": "done", "created": "2026-12-19T09:00:00"}], [])
+    assert board.proposal_state({"action": {"kind": "experiments", "names": ["x"]}}, ctx)["status"] == "끝남"
+    part = board.proposal_state({"action": {"kind": "experiments", "names": ["x", "y"]}, "hours": 2}, ctx)
+    assert part["ok"] and part["names"] == ["y"] and part["minutes"] == 60.0  # only the one not run yet
     assert board.hours_text(None) == "시간 모름" and board.hours_text(45) == "약 45분" and board.hours_text(600) == "약 10시간"
 
 
@@ -449,3 +455,43 @@ def test_report_files_read_without_problems():
         lines = [*(x for sec in report["sections"] for x in (*sec["text"], *sec["bullets"])),
                  *(x for items in report["opinions"].values() for x in items)]
         assert all(isinstance(x, str) for x in lines), (path.name, [x for x in lines if not isinstance(x, str)])
+
+
+def test_long_horizon_card_indexes_every_method_to_the_recipe_schedule(tmp_path):
+    """장기 예측 L0: per target each method's error at each distance against 레시피 일정 평균 (= 100), from the newest
+    run of the experiment only; the most accurate method per distance leaves out the references that know the future
+    step times; the per-job file adds the step-change split and the p90."""
+
+    from ald_lab.report import ops
+
+    exp = tmp_path / "experiments" / board.LONG_EXPERIMENT / "20261227-010000"
+    rows = []
+    for label, (near, far) in {"schedule": (1.0, 2.0), "analog": (0.5, 3.0), "template": (0.2, 0.4),
+                               "persistence": (0.4, 9.0)}.items():
+        job = f"VG11__{label}"
+        (exp / "jobs" / job).mkdir(parents=True)
+        metrics = {"p90_by_horizon": {"60s": 1.5}, "by_horizon_step": {"60s": {"same": 0.1, "changed": 0.9, "changed_share": 0.25}}}
+        (exp / "jobs" / job / "metrics_validation.json").write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+        rows.append({"base": board.LONG_EXPERIMENT, "stamp": exp.name, "status": "완료", "job_status": "ok", "target": "VG11",
+                     "unit": "Torr", "label": label, "mae": (near + far) / 2, "mae_60s": near, "mae_1800s": far,
+                     "exp_dir": str(exp), "job_id": job})
+    rows.append({**rows[0], "stamp": "20261226-000000", "mae_60s": 99.0})  # an older run of the same experiment
+    rows.append({**rows[0], "base": "other", "mae_60s": 99.0})
+    data = board.long_rows(pd.DataFrame(rows))
+    assert data["horizons"] == [60, 1800] and data["stamp"] == exp.name and not data["running"]
+    vg = data["targets"][0]
+    assert vg["methods"]["schedule"]["index"] == {60: 100.0, 1800: 100.0}
+    assert vg["methods"]["analog"]["index"] == {60: pytest.approx(50.0), 1800: pytest.approx(150.0)}
+    assert vg["best"] == {60: "persistence", 1800: "schedule"}  # not 레시피 평균 with the real step times
+    assert vg["methods"]["analog"]["detail"][60] == {"p90": 1.5, "same": 0.1, "changed": 0.9, "changed_share": 0.25}
+    assert vg["methods"]["analog"]["detail"][1800] == {"p90": None}
+    assert board.long_rows(pd.DataFrame(rows[-1:])) is None and board.long_rows(None) is None
+
+    card = ops.z_long({"ledger": pd.DataFrame(rows)})
+    assert card.count('class="o-sm"') == 1 and "1분 뒤" in card and "30분 뒤" in card
+    assert "궤적 완성 · 30분 뒤: MAE 3 Torr (레시피 일정 평균 2의 150%)" in card and "step 바뀜 25%" in card
+    assert "o-lmover" in card  # 현재값 유지 at 30 min (450) sits on the top edge, hollow
+    assert "제안을 넣으면" in ops.z_long({"ledger": None})
+    waiting = ops.z_long({"ledger": None, "requests": [{"name": board.LONG_EXPERIMENT, "status": "queued"}]})
+    assert "대기열에 있음" in waiting and "제안을 넣으면" not in waiting
+

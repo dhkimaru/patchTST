@@ -106,6 +106,9 @@ CARDS = {
     29: ("R", 2242, "next", "29", "P3 교차검증 · 3~4단계", "12-26 ~ · 요청 60건", "1초 값 채점으로 판정",
          "6개 × 5묶음", ["나으면 미래값 예측을 0.5초로", "3단계 N3 학습형 주기 · N1 사전학습", "결합 · 확정 뒤 시험 run 한 번"],
          "계획", None),
+    30: ("R", 2504, "next", "30", "장기 예측 L 트랙", "12-26 ~ · L0은 CPU 약 2시간", "예측 거리 1 · 5 · 10 · 30분",
+         "L0 ~ L3", ["L0 기준선 · 편차 유지 · 궤적 완성", "L1 PatchTST 편차 예측 · 여러 해상도", "L2 공정 진행 시간축 · step 시간표"],
+         "계획", None),
 }
 VERDICT_COLOR = {"채택": "good", "채택 유지": "good", "일부 채택": "good", "유력": "good", "확인": "fact", "정정": "warn",
                  "문제 발견": "problem", "계획": "next"}
@@ -205,7 +208,7 @@ def figure(t):
 
     # header + hero number
     p.append(T(40, 46, "실험 로드맵", t, 26, "ink", 800))
-    p.append(T(40, 73, "가상 센서 오차의 원인 추적과 해결, 그리고 극한 탐색으로 · 1~654차, 12-25 기준", t, 13.5, "ink2"))
+    p.append(T(40, 73, "가상 센서 오차의 원인 추적과 해결, 그리고 극한 탐색으로 · 1~654차, 12-26 기준", t, 13.5, "ink2"))
     v1, v2 = "1.0~2.2배", "0.4~1.2배"
     w2 = tw(v2, 22, True); w1 = tw(v1, 22, True)
     x2 = 940 - w2; xa = x2 - 30; x1 = xa - 6 - w1
@@ -280,7 +283,7 @@ def figure(t):
     y24 = my(24)
     arrow(p, t, (rgt(24), y24), (lft(25) - GAP, y24), "r", "next")
     arrow(p, t, (rgt(25), y24), (lft(26) - GAP, y24), "r", "next")
-    for k_up, k_down in ((24, 27), (25, 28), (26, 29)):
+    for k_up, k_down in ((24, 27), (25, 28), (26, 29), (29, 30)):
         arrow(p, t, (cx(k_up), bot(k_up)), (cx(k_down), top(k_down) - GAP), "d", "next")
 
     for k in CARDS:
@@ -317,6 +320,7 @@ def figure(t):
     pill(p, t, cx(24) + 18, y_gap, "전파 보류 → 자체 탐색", "next", "start")
     pill(p, t, cx(25) + 18, y_gap, "대표 6개 → 전부", "next", "start")
     pill(p, t, cx(26) + 18, y_gap, "1초 값으로 → 5묶음", "next", "start")
+    pill(p, t, cx(29) + 18, (bot(29) + top(30)) / 2, "10~30초 → 먼 미래", "next", "start")
 
     # experiments that did not lead on
     fy = max(bot(k) for k in CARDS) + 36
@@ -337,7 +341,7 @@ def figure(t):
         p.append(T(40, ny + 18 * i, line, t, 11.5, "muted"))
     H = ny + 70
     title = ("실험 로드맵: 가상 센서의 검증 대비 시험 run 오차를 1.0~2.2배에서 0.4~1.2배로 줄이고, "
-             "하이퍼파라미터 · 공정 파라미터 극한 탐색으로 넘어가기까지 (1~654차, 12-25)")
+             "하이퍼파라미터 · 공정 파라미터 극한 탐색으로 넘어가기까지 (1~654차, 12-26)")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
             f'aria-label="{escape(title)}" font-family="{FONT}"><title>{escape(title)}</title>{"".join(p)}</svg>')
 

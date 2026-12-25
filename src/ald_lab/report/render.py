@@ -24,6 +24,7 @@ from ..data.catalog import CYCLE_STEPS
 from ..data.raw import DATE_COLUMN, META_COLUMNS, TIME_COLUMN
 from ..journal import STAGE_LABELS
 from ..models import defaults as model_defaults
+from ..models.cards import BASELINE_MODELS as CARD_BASELINES
 from ..models.cards import model_card, task_card
 from ..paths import PROJECT_ROOT, resolve_paths
 from . import archs, diagram, lab, ops, overview, player
@@ -198,7 +199,8 @@ def target_name(target: str, unit: Any = None) -> str:
 
 LABEL_BASE = {"patchtst": "PatchTST", "patchtst_mix": "PatchTST 혼합", "lightgbm": "LightGBM", "ridge": "Ridge",
               "dlinear": "DLinear", "itransformer": "iTransformer", "gru": "GRU", "pls": "PLS", "persistence": "현재값 유지",
-              "template": "레시피 평균", "schedule": "레시피 일정 평균", "mean": "학습 평균"}
+              "template": "레시피 평균", "schedule": "레시피 일정 평균", "mean": "학습 평균", "offset": "편차 유지",
+              "offset_plan": "편차 유지 (계획 일정)", "offset_actual": "편차 유지 (실제 일정, 참고)", "analog": "궤적 완성"}
 LABEL_KEYS = {"d_model": "d_model {}", "patch_seconds": "patch {}초", "stride_seconds": "간격 {}초", "n_heads": "head {}",
               "n_layers": "층 {}", "d_ff": "FFN {}", "dropout": "dropout {}", "revin_center": "RevIN {}", "revin": "RevIN {}",
               "train.lr": "lr {}", "channel_mode": "{}", "num_leaves": "잎 {}", "learning_rate": "학습률 {}",
@@ -897,7 +899,8 @@ def _outputs(data: ReportData) -> str:
 
 
 MODEL_GROUPS = (  # (category, one line, models in display order, colour)
-    ("기준선", "학습 없음 · 성능 비교의 기준", ("persistence", "template", "schedule", "mean"), "var(--muted)"),
+    ("기준선", "학습 없음 · 성능 비교의 기준", ("persistence", "template", "schedule", "offset", "analog", "mean"),
+     "var(--muted)"),
     ("고전 ML", "window를 요약 특징으로 바꿔 학습 · CPU 수 분", ("ridge", "pls", "lightgbm"), "var(--s2)"),
     ("딥러닝", "시계열을 직접 입력하는 신경망 · GPU", ("dlinear", "gru", "patchtst", "itransformer"), "var(--s3)"),
 )
@@ -913,6 +916,10 @@ BASELINE_ROWS = {  # how it predicts, the task, what beating it means
     "template": ("같은 레시피 step·위치의 학습 run 평균", "가상 센서", "레시피 외 장비 상태를 반영함"),
     "schedule": ("레시피 평균을 계획된 step 일정으로 읽음 (미래 step 시각은 학습 run의 보통 길이로 추정)", "장기 예측",
                  "실제 미래 step 시각 없이 레시피 일정보다 나음"),
+    "offset": ("레시피 일정 평균 + 지금 편차 (거리마다 남길 비율을 학습 run으로)", "장기 예측",
+               "지금 수준 차이를 이어 가는 것보다 나음"),
+    "analog": ("학습 run에서 지금과 비슷했던 순간 16개의 이후 값 중앙값", "장기 예측",
+               "실제 step 길이의 흔들림까지 담은 기준보다 나음"),
     "mean": ("학습 run 값의 평균", "두께", "run 간 차이를 설명함"),
 }
 TASK_LEARNING = (  # task, output, baseline, classic, deep, evaluation
@@ -1600,6 +1607,8 @@ def _defaults_text(name: str, task: str) -> str:
         return _params_text({k: d[k] for k in keys if k in d})
     if name == "pls":
         return _params_text(model_defaults.VM_PLS)
+    if name in ("offset", "analog"):
+        return _params_text(model_defaults.OFFSET if name == "offset" else model_defaults.ANALOG)
     if name in model_defaults.DEEP:
         return _params_text(model_defaults.DEEP[name])
     return "-"
@@ -1611,6 +1620,10 @@ def _auto_text(name: str, task: str, patience: Any) -> str:
                 else "규제 강도 alpha: 검증 run으로 " + " · ".join(f"{a:g}" for a in model_defaults.RIDGE_ALPHAS) + " 중 선택")
     if name == "lightgbm" and task != "thickness":
         return f"반복 수: 검증 손실로 조기 종료 (최대 {model_defaults.LIGHTGBM['n_estimators']:,}회)"
+    if name == "offset":
+        return "편차를 남길 비율: 거리마다 학습 run으로 (절대 오차가 가장 작게)"
+    if name == "analog":
+        return "남은 편차의 비율: 학습 run을 둘로 나눠 서로 맞춘 뒤 거리마다"
     if name in model_defaults.DEEP:
         return f"epoch 수: 조기 종료 (patience {patience}) · 학습률: 검증 손실이 멈추면 절반으로"
     return "-"
@@ -2185,7 +2198,7 @@ def _weights(data: ReportData) -> str:
 # Fixed categorical order for models in the GPU timeline; baselines are grey. Named in a text legend.
 TIMELINE_COLORS = {"ridge": "var(--s1)", "lightgbm": "var(--s2)", "patchtst": "var(--s3)", "dlinear": "var(--s4)",
                    "itransformer": "var(--s5)", "gru": "var(--s6)", "pls": "var(--s7)"}
-BASELINE_MODELS = {"persistence", "template", "schedule", "mean"}
+BASELINE_MODELS = set(CARD_BASELINES)
 
 
 def _speed_reference(data: ReportData) -> dict[str, Any]:

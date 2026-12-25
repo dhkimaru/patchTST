@@ -1667,6 +1667,9 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
             elif q.get("estimate_minutes") is not None and q.get("estimate_wall"):
                 minutes = float(q["estimate_minutes"])  # measured on the same setting: overheads included
                 item["basis"] = "같은 설정이 실제로 걸린 시간으로 추정"
+            elif q.get("estimate_minutes") is not None and q.get("estimate_note"):
+                minutes = float(q["estimate_minutes"])  # a report proposal's hours, taken as they are
+                item["basis"] = str(q["estimate_note"])
             elif q.get("estimate_minutes") is not None:
                 minutes = float(q["estimate_minutes"]) * factor
                 item["basis"] = "기록의 학습 시간으로 추정" + measured

@@ -1,0 +1,45 @@
+# 장기 예측 L0 (12-26 사용자 결정 "L0부터 시작"): 같은 8개 대상의 1분 · 5분 · 10분 · 30분 뒤 값을 기준선으로만 잰다.
+# 목적은 이후 L1 ~ L3(PatchTST에 step 정보 · 레시피 궤적 · 다중 해상도 · 다른 run 검색을 넣는 실험)이 넘어야 할 선을
+# 거리마다 정하는 것. GPU를 쓰는 모델은 없고(LightGBM은 CPU), 30분 뒤가 run 안에 있는 시점만 모든 거리에서 같이 잰다.
+# - 레시피 평균(template): 예측 시점에 실제로 돌던 step을 trace에서 읽음 (미래 step 시각을 앎, 참고용)
+# - 레시피 일정 평균(schedule): 지금 step과 학습 run의 보통 step 길이 · 순서로 예측 시점의 step을 추정
+# - 편차 유지(offset): 레시피 평균 + 지금 편차. 편차를 얼마나 남길지는 거리마다 학습 run으로 정함.
+#   계획 일정(timing plan)은 미리 알 수 있는 정보만, 실제 일정(timing actual)은 미래 step 시각을 아는 참고용
+# - 궤적 완성(analog): 학습 run에서 같은 step · 비슷한 위치 · 비슷한 편차 · 비슷한 run 경과 시간이던 순간
+#   16개(run마다 하나)를 찾아, 그 뒤에 실제로 일어난 값의 중앙값 (step 길이가 run마다 다른 것을 그대로 반영)
+# - LightGBM: 학습하는 모델 중 CPU 기준 (지금 값 대비 변화를 거리마다 학습). 잎 최소 샘플 20은 11-11 거리 전용
+#   LightGBM에서 대체로 나았던 값
+# 채점에는 거리별로 "그 사이 step이 바뀌었는지"(바뀐 시점 · 그대로인 시점 오차)와 p90 오차가 함께 남는다.
+# study 표시가 있어 채택 판정 · 최고 기록에는 섞이지 않고 누적 기록과 진행 현황의 장기 예측 그림에 들어간다.
+name: l0_long_baselines
+study: long_l0
+task: forecast
+description: 장기 예측 L0 · 1분 ~ 30분 뒤 값의 기준선 (레시피 일정, 편차 유지, 궤적 완성, LightGBM)
+targets: [VG11, APCValveMon, TempAct_U, TempAct_C, TempAct_L, MFCMon_L.POS, MFCMon_P.POS, AUXMon_R.PWR]
+data:
+  split: split_v2
+  sample_seconds: 1.0
+  region: all
+  inputs: all
+window:
+  context_seconds: 192
+  horizons_seconds: [60, 300, 600, 1800]
+train:
+  batch_size: 1024
+  max_epochs: 40
+  windows_per_epoch: 200000
+  patience: 6
+seeds: [42]
+models:
+  - persistence
+  - template                 # 레시피 평균 (실제 일정, 참고)
+  - schedule                 # 레시피 일정 평균
+  - name: offset             # 편차 유지 (계획 일정)
+    label: offset_plan
+    params: {timing: plan}
+  - name: offset             # 편차 유지 (실제 일정, 참고)
+    label: offset_actual
+    params: {timing: actual}
+  - analog                   # 궤적 완성
+  - name: lightgbm
+    params: {min_child_samples: 20}

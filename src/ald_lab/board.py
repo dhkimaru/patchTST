@@ -902,6 +902,72 @@ def fcx_rows(measured: dict[str, Any] | None, requests: list[dict[str, Any]]) ->
 
 # ----------------------------------------------------------------------------- proposals
 
+# ----------------------------------------------------------------------------- 장기 예측 L0
+
+LONG_EXPERIMENT = "l0_long_baselines"
+LONG_REFERENCE = "schedule"  # 레시피 일정 평균 = 100 at every distance: the fair recipe yardstick (no future step times)
+LONG_METHODS = (  # (job label, words, chart class, knows the future step timing)
+    ("persistence", "현재값 유지", "o-lm-keep", False),
+    ("offset_plan", "편차 유지", "o-lm-off", False),
+    ("analog", "궤적 완성", "o-lm-ana", False),
+    ("lightgbm", "LightGBM", "o-lm-gbm", False),
+    ("template", "레시피 평균 · 실제 일정", "o-lm-tpl", True),
+    ("offset_actual", "편차 유지 · 실제 일정", "o-lm-off o-lm-ref", True),
+)
+LONG_PEEKS = {label for label, _, _, peeks in LONG_METHODS if peeks}
+LONG_ORDER = ("VG11", "APCValveMon", "TempAct_U", "TempAct_C", "TempAct_L", "MFCMon_L.POS", "MFCMon_P.POS", "AUXMon_R.PWR")
+
+
+def long_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT) -> dict[str, Any] | None:
+    """장기 예측 L0 from the newest run of ``experiment``: per target each method's MAE at each distance (seeds
+    averaged), its change against 레시피 일정 평균 (= 100), and per job the error split by whether the step changed in
+    between and the p90 (``metrics_validation.json``). None before the experiment has any result."""
+
+    if ledger is None or not len(ledger) or "base" not in ledger:
+        return None
+    rows = ledger[(ledger["base"] == experiment) & ledger["mae"].notna()]
+    if "job_status" in rows:
+        rows = rows[rows["job_status"].fillna("ok") == "ok"]
+    if not len(rows):
+        return None
+    stamp = str(rows["stamp"].max())
+    rows = rows[rows["stamp"] == stamp]
+    horizons = sorted(int(c[4:-1]) for c in rows.columns if re.fullmatch(r"mae_\d+s", str(c)) and rows[c].notna().any())
+    targets = []
+    for target in sorted(rows["target"].unique(), key=lambda t: (LONG_ORDER.index(t) if t in LONG_ORDER else 99, t)):
+        group = rows[rows["target"] == target]
+        unit = str(group["unit"].dropna().iloc[0]) if group["unit"].notna().any() else ""
+        methods: dict[str, dict[str, Any]] = {}
+        for label, part in group.groupby("label"):
+            mae = {h: float(part[f"mae_{h}s"].mean()) for h in horizons if part[f"mae_{h}s"].notna().any()}
+            detail: dict[int, dict[str, Any]] = {}
+            job = part.iloc[0]
+            doc = _read_json(Path(str(job["exp_dir"])) / "jobs" / str(job["job_id"]) / "metrics_validation.json")
+            metrics = (doc or {}).get("metrics") or {}
+            for h in horizons:
+                split = (metrics.get("by_horizon_step") or {}).get(f"{h}s") or {}
+                detail[h] = {"p90": (metrics.get("p90_by_horizon") or {}).get(f"{h}s"), **split}
+            methods[str(label)] = {"mae": mae, "detail": detail, "seeds": len(part)}
+        ref = (methods.get(LONG_REFERENCE) or {}).get("mae") or {}
+        for m in methods.values():
+            m["index"] = {h: v / ref[h] * 100 for h, v in m["mae"].items() if ref.get(h)}
+        best = {}
+        for h in horizons:  # the most accurate method one could run then (not those given the future step times)
+            fair = [(m["mae"][h], label) for label, m in methods.items() if h in m["mae"] and label not in LONG_PEEKS]
+            best[h] = min(fair)[1] if fair else None
+        targets.append({"target": target, "unit": unit, "methods": methods, "best": best})
+    running = bool((rows.get("status") == "실행 중").any()) if "status" in rows else False
+    return {"stamp": stamp, "horizons": horizons, "targets": targets, "running": running,
+            "jobs": len(rows)}
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]], log: list[dict[str, Any]], *,
                      measured: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a proposal needs to know whether it can be queued now and how long it would take (``measured``: the
@@ -1098,7 +1164,12 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         busy = [n for n in names if n in ctx["active"]]
         if busy:
             return {**out, "status": "실행 중" if "running" in {ctx["active"][n] for n in busy} else "대기 중", "cls": "run"}
-        return {**out, "ok": True, "names": names, "requests": len(names), "minutes": float(hours) * 60 if hours else None}
+        left = [n for n in names if n not in ctx.get("finished", set())]
+        if names and not left:  # every experiment finished once: its results are on the screens, nothing to queue
+            return {**out, "status": "끝남", "cls": "good"}
+        share = len(left) / len(names) if names else 1.0
+        return {**out, "ok": True, "names": left, "requests": len(left),
+                "minutes": float(hours) * 60 * share if hours else None}
     return {**out, "status": str(p.get("status") or "참고")}
 
 

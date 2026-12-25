@@ -45,8 +45,10 @@ def regression_metrics(
     bundle: Bundle,
     horizons_seconds: list[float],
     transition_seconds: float = TRANSITION_SECONDS,
+    ends: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Metrics for ``(n, H, T)`` arrays in physical units; ``rows`` are the bundle rows ``(n, H)``."""
+    """Metrics for ``(n, H, T)`` arrays in physical units; ``rows`` are the bundle rows ``(n, H)``. With the window
+    ends ``(n,)`` the error is also split per horizon by whether the recipe step changed in between."""
 
     err = np.abs(y_pred - y_true)  # (n, H, T)
     sq = (y_pred - y_true) ** 2
@@ -67,6 +69,9 @@ def regression_metrics(
                          for i, label in enumerate(labels)}
     first = pos_s < SHORT_TRANSITION_SECONDS
     by_transition = {f"first_{SHORT_TRANSITION_SECONDS:g}s": _mae(e, first), "later": _mae(e, ~first)}
+    extra: dict[str, Any] = {"p90_by_horizon": {label: float(np.quantile(e[:, i], 0.9)) for i, label in enumerate(labels)}}
+    if ends is not None:
+        extra["by_horizon_step"] = by_step_change(e, rows, np.asarray(ends), bundle, labels)
     return {
         "mae": float(err.mean()),
         "rmse": float(np.sqrt(sq.mean())),
@@ -81,7 +86,27 @@ def regression_metrics(
         "by_step": _by_step(e, rows, bundle),
         "n_windows": int(err.shape[0]),
         "transition_seconds": transition_seconds,
+        **extra,
     }
+
+
+def step_instances(bundle: Bundle) -> np.ndarray:
+    """A number per row that changes whenever the recipe step (or the time segment) changes."""
+
+    key, seg = np.asarray(bundle.step_key), np.asarray(bundle.seg_id)
+    return np.cumsum(np.r_[True, (key[1:] != key[:-1]) | (seg[1:] != seg[:-1])])
+
+
+def by_step_change(e: np.ndarray, rows: np.ndarray, ends: np.ndarray, bundle: Bundle,
+                   labels: list[str]) -> dict[str, dict[str, float | None]]:
+    """Per horizon: MAE where the run is still in the same step at the target time, where the step has changed, and
+    the share of windows where it changed (장기 예측 L0: far out, most of the error comes from step timing)."""
+
+    inst = step_instances(bundle)
+    changed = inst[rows] != inst[ends][:, None]
+    return {label: {"same": _mae(e[:, i], ~changed[:, i]), "changed": _mae(e[:, i], changed[:, i]),
+                    "changed_share": float(changed[:, i].mean()) if len(changed) else None}
+            for i, label in enumerate(labels)}
 
 
 def _by_step(e: np.ndarray, rows: np.ndarray, bundle: Bundle) -> dict[str, list[float]]:

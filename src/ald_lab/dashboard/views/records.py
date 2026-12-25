@@ -11,13 +11,13 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from ...ledger import best_by_target, best_over_time
-from ...models.cards import model_card
+from ...models.cards import BASELINE_MODELS, model_card
 from ..state import ledger, theme_mode
 from ..theme import tokens
 from ..ui import chart, empty_state, kpi_row, table
 
 TASK_LABELS = {"forecast": "미래값 예측", "virtual_sensor": "가상 센서", "thickness": "두께(VM)"}
-BASELINES = ("persistence", "template", "schedule", "mean")
+BASELINES = BASELINE_MODELS
 MODEL_ORDER = ("ridge", "pls", "lightgbm", "patchtst", "itransformer", "dlinear", "gru")
 
 

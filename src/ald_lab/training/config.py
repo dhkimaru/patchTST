@@ -149,8 +149,8 @@ def _models(doc: list[Any], task: str) -> list[ModelSpec]:
         allowed = VM_MODELS if task == "thickness" else (*BACKBONES, *CLASSIC_MODELS)
         if name not in allowed:
             raise ConfigError(f"model {name!r} is not available for task {task}; choose from {sorted(allowed)}")
-        if task == "virtual_sensor" and name == "persistence":
-            raise ConfigError("persistence needs the target as an input; it does not apply to virtual sensors")
+        if task == "virtual_sensor" and name in ("persistence", "offset", "analog"):
+            raise ConfigError(f"{name} needs the target as an input; it does not apply to virtual sensors")
         for key, values in spec.grid.items():
             if not isinstance(values, list) or not values:
                 raise ConfigError(f"grid {name}.{key} must be a non-empty list")

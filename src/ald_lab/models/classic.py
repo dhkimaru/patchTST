@@ -9,6 +9,13 @@
 - ``schedule``: the same template, but the step at the target time is projected
   from the current step with the typical step durations and step order of the
   train runs (a recipe plan known in advance), so it does not see future timing.
+- ``offset`` (장기 예측 L0, 레시피 + 지금 편차 유지): the recipe mean where the run
+  will be, plus the target's current deviation from the recipe mean, its weight
+  fitted per horizon on the train windows (``timing: plan`` like ``schedule``,
+  ``timing: actual`` like ``template`` as a reference).
+- ``analog`` (장기 예측 L0, 궤적 완성): the most similar moments of the train runs
+  (same step, near the same position, similar deviation and run time, one per
+  run) and the median of what followed them.
 - ``ridge`` and ``lightgbm``: regressors on window summary features
   (last, mean, std, min, max, recent change of every input channel). By
   default they learn the *correction* to the task baseline (the change from
@@ -23,7 +30,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -34,7 +41,11 @@ from ..training.windows import WindowSet, evenly_spaced
 from . import defaults
 
 FEATURES_PER_CHANNEL = ("last", "mean", "std", "min", "max", "delta")
-CLASSIC_MODELS = ("persistence", "template", "schedule", "ridge", "lightgbm")
+CLASSIC_MODELS = ("persistence", "template", "schedule", "offset", "analog", "ridge", "lightgbm")
+# Models that read the recipe mean at every row (``ws.template``) and the step plan (``ws.recipe``, ``ws.schedule``,
+# step key and position): the runner and the final test attach them, and the job folder keeps both.
+TEMPLATE_MODELS = ("template", "offset", "analog")
+PLAN_MODELS = ("schedule", "offset", "analog")
 
 
 def window_features(x: torch.Tensor) -> torch.Tensor:
@@ -238,6 +249,19 @@ class StepSchedule:
             out_pos[moved] = after_pos[r, t]
         return out_key, np.minimum(out_pos, self.cap)
 
+    def stays(self, key: np.ndarray, pos: np.ndarray, ahead: np.ndarray) -> np.ndarray:
+        """Whether the plan keeps each (key, pos) ``(n,)`` in its current step ``ahead`` ``(H,)`` samples later
+        ``(n, H)``: the same rule as :meth:`future` (a step never seen ending lasts)."""
+
+        key = np.asarray(key, dtype=np.int64)
+        pos = np.asarray(pos, dtype=np.int64)
+        ahead = np.asarray(ahead, dtype=np.int64)
+        known = pd.Series({k: v for k, v in self.duration.items() if k in self.next}, dtype="float64")
+        d = pd.Series(key).map(known).to_numpy(dtype=np.float64)
+        has = ~np.isnan(d)
+        remaining = np.where(has, np.maximum(np.nan_to_num(d, nan=0.0) - pos, 0.0), 0.0)
+        return (~has)[:, None] | (ahead[None, :] < remaining[:, None])
+
     def save(self, directory: Path) -> None:
         (directory / "schedule.json").write_text(json.dumps(
             {"cap": self.cap, "duration": {str(k): v for k, v in self.duration.items()},
@@ -285,6 +309,300 @@ class Schedule(ClassicModel):
         values = recipe.lookup(keys.reshape(-1), pos.reshape(-1))
         return values.reshape(len(idx), len(ws.horizons), -1).astype(np.float32)
 
+
+
+# ----------------------------------------------------------------------------- 장기 예측 L0 기준선
+
+def _target_channel(ctx: dict[str, Any], name: str) -> int:
+    channels = ctx.get("target_channels")
+    if not channels:
+        raise ValueError(f"{name} needs the target among the inputs (forecast task)")
+    return int(channels[0])
+
+
+def deviation_features(ws: WindowSet, idx: np.ndarray, channel: int) -> np.ndarray:
+    """The target's deviation from the recipe mean in each window ``(n, 2)``: at the last row and averaged over the
+    window, in the target's standardized units. Only the window's own rows of the target input are read."""
+
+    template = getattr(ws, "template", None)
+    if template is None:
+        raise ValueError("template values were not attached to this window set")
+    d = ws.x[:, channel].cpu().numpy().astype(np.float64) - np.asarray(template, dtype=np.float64)[:, 0]
+    total = np.concatenate([[0.0], np.cumsum(d)])
+    ends = ws.ends_np[idx]
+    span = int(ws.context)  # windows never cross a segment start, so the sum stays inside the run
+    return np.stack([d[ends], (total[ends + 1] - total[ends + 1 - span]) / span], axis=1)
+
+
+def lad_weights(x: np.ndarray, r: np.ndarray, *, ridge: float = 1e-3, iterations: int = 25) -> np.ndarray:
+    """Weights ``w`` of ``r ≈ x @ w`` (no intercept) that minimise the absolute error, by reweighted least squares;
+    a small ridge keeps two nearly equal columns from cancelling out."""
+
+    x = np.asarray(x, dtype=np.float64)
+    r = np.asarray(r, dtype=np.float64)
+    n, p = x.shape
+    if n < max(p, 1) * 10:
+        return np.zeros(p)
+    eye = np.eye(p) * ridge * max(float(np.mean(np.sum(x * x, axis=1))), 1e-12)
+    eps = max(1e-6, 1e-3 * float(np.median(np.abs(r))))
+    weights = np.ones(n)
+    w = np.zeros(p)
+    for _ in range(iterations):
+        xw = x * weights[:, None]
+        total = float(weights.sum())
+        w = np.linalg.solve(xw.T @ x / total + eye, xw.T @ r / total)
+        weights = 1.0 / np.maximum(np.abs(r - x @ w), eps)
+    return w
+
+
+class Offset(ClassicModel):
+    """레시피 + 지금 편차 유지: the recipe mean where the run will be at each horizon, plus the target's current
+    deviation from the recipe mean (last row and window mean) with weights fitted per horizon on the train windows
+    (least absolute error), separately for "the plan keeps the current step" and "the plan has moved on".
+
+    ``timing: plan`` places the run at the target time with the train runs' step plan (:class:`StepSchedule`, as the
+    ``schedule`` baseline); ``timing: actual`` reads the step that really runs then (as ``template``): a reference
+    for how much knowing the future step timing is worth, not a forecast one could make."""
+
+    name = "offset"
+    DEFAULTS: ClassVar[dict[str, Any]] = dict(defaults.OFFSET)
+    MIN_GROUP = 200  # fewer train windows in a group: that group uses the pooled weights
+
+    def _timing(self) -> str:
+        timing = str({**self.DEFAULTS, **self.params}["timing"])
+        if timing not in ("plan", "actual"):
+            raise ValueError(f"offset timing must be plan or actual: {timing!r}")
+        return timing
+
+    def base(self, ws: WindowSet, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Recipe mean ``(n, H)`` where the run is at each horizon, and whether the plan keeps the step ``(n, H)``."""
+
+        recipe, plan = getattr(ws, "recipe", None), getattr(ws, "schedule", None)
+        if recipe is None or plan is None or getattr(ws, "template", None) is None:
+            raise ValueError("the recipe template and step schedule were not attached to this window set")
+        ends = ws.ends_np[idx]
+        key, pos = np.asarray(ws.step_key)[ends], np.asarray(ws.step_pos)[ends]
+        ahead = np.asarray(ws.horizons)
+        stays = plan.stays(key, pos, ahead)
+        if self._timing() == "actual":
+            base = np.asarray(ws.template)[ws.target_rows(idx)][..., 0]
+        else:
+            keys, at = plan.future(key, pos, ahead)
+            base = recipe.lookup(keys.reshape(-1), at.reshape(-1))[:, 0].reshape(len(idx), len(ahead))
+        return base.astype(np.float64), stays
+
+    def fit(self, train: WindowSet, val: WindowSet, ctx: dict[str, Any]) -> dict[str, Any]:
+        p = {**self.DEFAULTS, **self.params}
+        channel = _target_channel(ctx, self.name)
+        tidx = evenly_spaced(len(train), int(p["max_train_windows"]))
+        base, stays = self.base(train, tidx)
+        feats = deviation_features(train, tidx, channel)
+        y = target_matrix(train, tidx)[..., 0].astype(np.float64)
+        n_h = len(train.horizons)
+        self.weights = np.zeros((n_h, 2, 2))  # horizon × (plan moved on, plan keeps the step) × (last, window mean)
+        counts = np.zeros((n_h, 2), dtype=np.int64)
+        for h in range(n_h):
+            r = y[:, h] - base[:, h]
+            pooled = lad_weights(feats, r)
+            for g in (0, 1):
+                mask = stays[:, h] == bool(g)
+                counts[h, g] = int(mask.sum())
+                self.weights[h, g] = lad_weights(feats[mask], r[mask]) if mask.sum() >= self.MIN_GROUP else pooled
+        self.info = {"timing": self._timing(), "train_windows": len(tidx), "weights": self.weights.tolist(),
+                     "group_windows": counts.tolist(), "residual": "none"}
+        return self.info
+
+    def predict(self, ws: WindowSet, idx: np.ndarray, ctx: dict[str, Any]) -> np.ndarray:
+        channel = _target_channel(ctx, self.name)
+        base, stays = self.base(ws, idx)
+        feats = deviation_features(ws, idx, channel)
+        n_h = len(ws.horizons)
+        coef = self.weights[np.arange(n_h)[None, :], stays.astype(np.int64)]  # (n, H, 2)
+        pred = base + np.einsum("nhk,nk->nh", coef, feats)
+        return pred[..., None].astype(np.float32)
+
+    def load_state(self, directory: Path) -> None:
+        super().load_state(directory)
+        self.weights = np.asarray(self.info["weights"], dtype=np.float64)
+
+
+def run_minutes(ws: WindowSet, rows: np.ndarray) -> np.ndarray:
+    """Minutes since the first row of each row's run (known while the run goes on)."""
+
+    run = np.asarray(ws.run_index)
+    uniq, first = np.unique(run, return_index=True)
+    start = np.zeros(int(uniq.max()) + 1, dtype=np.int64)
+    start[uniq] = first
+    return (rows - start[run[rows]]) * float(ws.sample_seconds) / 60.0
+
+
+def distinct_runs(nb: np.ndarray, runs: np.ndarray, k: int) -> np.ndarray:
+    """Per row of neighbour indices (nearest first), the first ``k`` from different runs; ``-1`` pads the rest."""
+
+    r = runs[nb]
+    order = np.argsort(r, axis=1, kind="stable")  # by run; ties keep the distance order
+    sorted_runs = np.take_along_axis(r, order, axis=1)
+    first_sorted = np.ones_like(sorted_runs, dtype=bool)
+    first_sorted[:, 1:] = sorted_runs[:, 1:] != sorted_runs[:, :-1]
+    first = np.zeros_like(first_sorted)
+    np.put_along_axis(first, order, first_sorted, axis=1)
+    rank = np.cumsum(first, axis=1)
+    keep = first & (rank <= k)
+    out = np.full((len(nb), k), -1, dtype=np.int64)
+    rows, cols = np.nonzero(keep)
+    out[rows, rank[rows, cols] - 1] = nb[rows, cols]
+    return out
+
+
+class Analog(ClassicModel):
+    """궤적 완성: for each moment, the ``k`` most similar moments of the train runs and the median of what followed
+    them at each horizon, plus the part of the current deviation those moments do not share.
+
+    Similar = the same recipe step, then near in (position in the step, the deviation from the recipe mean at the
+    last row and over the window, minutes since the run started), at most one moment per train run. The futures carry
+    the real spread of step timings, which the single plan of ``schedule`` and ``offset`` does not. The weight of the
+    remaining deviation is fitted per horizon on train windows matched only to the other half of the train runs
+    (a run is never its own neighbour)."""
+
+    name = "analog"
+    DEFAULTS: ClassVar[dict[str, Any]] = dict(defaults.ANALOG)
+
+    def _p(self) -> dict[str, Any]:
+        return {**self.DEFAULTS, **self.params}
+
+    @staticmethod
+    def _need(ws: WindowSet) -> None:
+        for attr in ("template", "recipe", "schedule", "step_key", "step_pos", "run_index", "sample_seconds"):
+            if getattr(ws, attr, None) is None:
+                raise ValueError(f"analog needs {attr} attached to this window set")
+
+    def moments(self, ws: WindowSet, idx: np.ndarray, channel: int) -> dict[str, np.ndarray]:
+        self._need(ws)
+        ends = ws.ends_np[idx]
+        dev = deviation_features(ws, idx, channel)
+        return {"key": np.asarray(ws.step_key, dtype=np.int64)[ends],
+                "pos": np.asarray(ws.step_pos, dtype=np.float64)[ends] * float(ws.sample_seconds),
+                "run": np.asarray(ws.run_index, dtype=np.int64)[ends], "dev": dev,
+                "minutes": run_minutes(ws, ends)}
+
+    def _scaled(self, m: dict[str, np.ndarray], key: int) -> np.ndarray:
+        """Distance coordinates of moments of one step key: position, deviation (in that step's spread), run time."""
+
+        p = self._p()
+        spread = self.spread.get(int(key), self.spread_all)
+        return np.column_stack([np.asarray(m["pos"], dtype=np.float64) / float(p["pos_seconds"]),
+                                np.asarray(m["dev"], dtype=np.float64) / spread,
+                                np.asarray(m["minutes"], dtype=np.float64) / float(p["run_minutes"])])
+
+    def _trees(self, mask: np.ndarray | None = None) -> dict[int, tuple[Any, np.ndarray]]:
+        from scipy.spatial import cKDTree
+
+        mem = self.memory
+        keep = np.ones(len(mem["key"]), dtype=bool) if mask is None else mask
+        out = {}
+        for k in np.unique(mem["key"][keep]):
+            rows = np.flatnonzero(keep & (mem["key"] == k))
+            out[int(k)] = (cKDTree(self._scaled({n: mem[n][rows] for n in ("pos", "dev", "minutes")}, int(k))), rows)
+        return out
+
+    def _complete(self, q: dict[str, np.ndarray], trees: dict[int, tuple[Any, np.ndarray]]
+                  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Median future ``(n, H)`` and median last-row deviation ``(n,)`` of each query's matched moments, and
+        whether any were found ``(n,)``."""
+
+        p = self._p()
+        k = int(p["k"])
+        n_h = self.memory["future"].shape[1]
+        future = np.full((len(q["key"]), n_h), np.nan)
+        dev = np.full(len(q["key"]), np.nan)
+        for key in np.unique(q["key"]):
+            if int(key) not in trees:
+                continue
+            tree, rows = trees[int(key)]
+            at = np.flatnonzero(q["key"] == key)
+            kq = min(4 * k, len(rows))
+            for start in range(0, len(at), 20_000):
+                part = at[start:start + 20_000]
+                x = self._scaled({n: q[n][part] for n in ("pos", "dev", "minutes")}, int(key))
+                _, nb = tree.query(x, k=kq, workers=-1)
+                nb = rows[np.asarray(nb).reshape(len(part), -1)]
+                pick = distinct_runs(nb, self.memory["run"], k)
+                valid = pick >= 0
+                safe = np.where(valid, pick, 0)
+                fut = np.where(valid[..., None], self.memory["future"][safe], np.nan)
+                last = np.where(valid, self.memory["dev"][safe, 0], np.nan)
+                future[part] = np.nanmedian(fut, axis=1)
+                dev[part] = np.nanmedian(last, axis=1)
+        return future, dev, ~np.isnan(dev)
+
+    def fit(self, train: WindowSet, val: WindowSet, ctx: dict[str, Any]) -> dict[str, Any]:
+        p = self._p()
+        channel = _target_channel(ctx, self.name)
+        midx = evenly_spaced(len(train), int(p["max_memory"]))
+        m = self.moments(train, midx, channel)
+        future = target_matrix(train, midx)[..., 0].astype(np.float32)
+        self.memory = {"key": m["key"], "pos": m["pos"].astype(np.float32), "run": m["run"],
+                       "dev": m["dev"].astype(np.float32), "minutes": m["minutes"].astype(np.float32),
+                       "future": future}
+        self._set_spread()
+        # The weight of the remaining deviation: train windows matched to the other half of the train runs.
+        runs = np.unique(m["run"])
+        half = np.isin(self.memory["run"], runs[::2])
+        fidx = evenly_spaced(len(train), int(p["max_fit_windows"]))
+        q = self.moments(train, fidx, channel)
+        y = target_matrix(train, fidx)[..., 0].astype(np.float64)
+        q_half = np.isin(q["run"], runs[::2])
+        fut = np.full(y.shape, np.nan)
+        dnb = np.full(len(fidx), np.nan)
+        for mine, other in ((q_half, ~half), (~q_half, half)):
+            if mine.any() and other.any():
+                sub = {n: v[mine] for n, v in q.items()}
+                f, d, _ = self._complete(sub, self._trees(other))
+                fut[mine], dnb[mine] = f, d
+        ok = ~np.isnan(dnb)
+        gap = q["dev"][:, 0] - dnb
+        self.alpha = np.array([lad_weights(gap[ok, None], y[ok, h] - fut[ok, h])[0] if ok.sum() else 0.0
+                               for h in range(y.shape[1])])
+        self.info = {"k": int(p["k"]), "memory": len(midx), "memory_runs": len(runs),
+                     "alpha": self.alpha.tolist(), "fit_windows": int(ok.sum()), "residual": "none"}
+        return self.info
+
+    def _set_spread(self) -> None:
+        dev = self.memory["dev"].astype(np.float64)
+        self.spread_all = np.maximum(dev.std(axis=0), 1e-6)
+        frame = pd.DataFrame(dev, columns=["a", "b"])
+        frame["key"] = self.memory["key"]
+        by_key = frame.groupby("key")[["a", "b"]].std(ddof=0).fillna(0.0)
+        floor = np.maximum(0.1 * self.spread_all, 1e-6)
+        self.spread = {int(k): np.maximum(row.to_numpy(), floor) for k, row in by_key.iterrows()}
+
+    def predict(self, ws: WindowSet, idx: np.ndarray, ctx: dict[str, Any]) -> np.ndarray:
+        channel = _target_channel(ctx, self.name)
+        q = self.moments(ws, idx, channel)
+        trees = getattr(self, "_all_trees", None)
+        if trees is None:
+            trees = self._all_trees = self._trees()
+        future, dnb, found = self._complete(q, trees)
+        pred = future + self.alpha[None, :] * (q["dev"][:, :1] - dnb[:, None])
+        if not found.all():  # a step no train run had: the recipe mean where the plan puts the run
+            miss = np.flatnonzero(~found)
+            pred[miss] = Schedule().predict(ws, idx[miss], ctx)[..., 0]
+        self.info["fallback_windows"] = int((~found).sum())
+        return pred[..., None].astype(np.float32)
+
+    def save(self, directory: Path) -> None:
+        super().save(directory)
+        mem = self.memory
+        np.savez_compressed(directory / "analog.npz", key=mem["key"].astype(np.int64), pos=mem["pos"],
+                            run=mem["run"].astype(np.int32), dev=mem["dev"], minutes=mem["minutes"],
+                            future=mem["future"], alpha=self.alpha)
+
+    def load_state(self, directory: Path) -> None:
+        super().load_state(directory)
+        state = np.load(directory / "analog.npz")
+        self.memory = {n: state[n] for n in ("key", "pos", "run", "dev", "minutes", "future")}
+        self.alpha = state["alpha"].astype(np.float64)
+        self._set_spread()
 
 def residual_mode(params: dict[str, Any], ws: WindowSet, ctx: dict[str, Any]) -> str:
     mode = str(params.get("residual", "auto"))
@@ -445,6 +763,8 @@ CLASSIC_REGISTRY: dict[str, type[ClassicModel]] = {
     "persistence": Persistence,
     "template": Template,
     "schedule": Schedule,
+    "offset": Offset,
+    "analog": Analog,
     "ridge": Ridge,
     "lightgbm": LightGBM,
 }

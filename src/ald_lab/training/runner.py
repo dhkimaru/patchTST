@@ -32,7 +32,7 @@ import torch
 from ..data.columns import load_column_dictionary
 from ..data.splits import RunSplit, load_split
 from ..journal import Journal
-from ..models.classic import CLASSIC_REGISTRY, RecipeTemplate, StepSchedule, plan_columns
+from ..models.classic import CLASSIC_REGISTRY, PLAN_MODELS, TEMPLATE_MODELS, RecipeTemplate, StepSchedule, plan_columns
 from ..models.deep import build_deep_model, count_parameters, resolve_params
 from ..paths import LabPaths
 from .config import (
@@ -146,6 +146,15 @@ def make_window_set(
     return WindowSet(x, y, ends, context=context, horizons=horizons, device=device)
 
 
+def attach_plan(ws: WindowSet, bundle: Bundle, recipe: RecipeTemplate, plan: StepSchedule) -> None:
+    """What the plan-reading baselines (:data:`PLAN_MODELS`) need on a window set: the recipe template and step plan
+    (both from the train runs), and each row's step key and position, run and the sample interval."""
+
+    ws.recipe, ws.schedule = recipe, plan
+    ws.step_key, ws.step_pos = np.asarray(bundle.step_key), np.asarray(bundle.step_pos)
+    ws.run_index, ws.sample_seconds = np.asarray(bundle.run_index), float(bundle.sample_seconds)
+
+
 @dataclass
 class TargetData:
     target: str
@@ -167,14 +176,14 @@ class TargetData:
         return self.template
 
     def attach_schedule(self, train_bundle: Bundle, val_bundle: Bundle) -> StepSchedule:
-        """Recipe template + step plan for the ``schedule`` baseline (future step timing from the plan only)."""
+        """Recipe template + step plan for the ``schedule``, ``offset`` and ``analog`` baselines (future step timing
+        from the plan only), with each row's step, run and the sample interval."""
 
         self.attach_template(train_bundle, val_bundle)
         cap = POSITION_CAP_ROWS // max(1, round(train_bundle.sample_seconds / 0.5))
         plan = StepSchedule(cap).fit(train_bundle)
         for ws, bundle in ((self.train, train_bundle), (self.val, val_bundle)):
-            ws.recipe, ws.schedule = self.template, plan
-            ws.step_key, ws.step_pos = np.asarray(bundle.step_key), np.asarray(bundle.step_pos)
+            attach_plan(ws, bundle, self.template, plan)
         return plan
 
     def plan_windows(self, train_bundle: Bundle, val_bundle: Bundle,
@@ -391,9 +400,9 @@ def run_job(
         else:
             model = CLASSIC_REGISTRY[job.model](job.params)
             ctx = {"seed": job.seed, "n_jobs": n_jobs, "target_channels": data.target_channels}
-            if job.model == "template" or cfg.task == "virtual_sensor" or job.params.get("residual") == "template":
+            if job.model in TEMPLATE_MODELS or cfg.task == "virtual_sensor" or job.params.get("residual") == "template":
                 data.attach_template(cache.train_bundle, cache.val_bundle)
-            plan = data.attach_schedule(cache.train_bundle, cache.val_bundle) if job.model == "schedule" else None
+            plan = data.attach_schedule(cache.train_bundle, cache.val_bundle) if job.model in PLAN_MODELS else None
             training = model.fit(data.train, data.val, ctx) or {}
             if plan is not None:
                 model.info.update(plan.info)
@@ -402,7 +411,7 @@ def run_job(
             infer_start = time.perf_counter()
             pred = model.predict(data.val, val_idx, ctx)
             model.save(job_dir)
-            if job.model in ("template", "schedule") or getattr(model, "residual", None) == "template":
+            if job.model in (*TEMPLATE_MODELS, *PLAN_MODELS) or getattr(model, "residual", None) == "template":
                 data.template.save(job_dir)
             if plan is not None:
                 plan.save(job_dir)
@@ -412,7 +421,7 @@ def run_job(
         y_true = data.scaler.inverse(data.val.y.cpu().numpy()[rows], [t])
         y_pred = data.scaler.inverse(pred, [t])
         metrics = regression_metrics(y_true, y_pred, rows=rows, bundle=cache.val_bundle,
-                                     horizons_seconds=cfg.horizon_labels)
+                                     horizons_seconds=cfg.horizon_labels, ends=data.val.ends_np[val_idx])
         baseline = baselines.get(job.target)
         is_baseline = job.model == cfg.baseline
         strengths, weaknesses = describe(
@@ -793,11 +802,11 @@ def predict_job(job_dir: Path, doc: dict[str, Any], model: Any, ws: WindowSet, b
             pred = pred * float(doc["model_config"].get("residual_scale", 1.0)) + template[ws.target_rows(idx)]
         return pred
     ws.template = None
-    if doc["job"]["model"] == "template" or getattr(model, "residual", None) == "template":
+    name = doc["job"]["model"]
+    if name in TEMPLATE_MODELS or getattr(model, "residual", None) == "template":
         ws.template = RecipeTemplate.load(job_dir).values(bundle)
-    if doc["job"]["model"] == "schedule":
-        ws.recipe, ws.schedule = RecipeTemplate.load(job_dir), StepSchedule.load(job_dir)
-        ws.step_key, ws.step_pos = np.asarray(bundle.step_key), np.asarray(bundle.step_pos)
+    if name in PLAN_MODELS:
+        attach_plan(ws, bundle, RecipeTemplate.load(job_dir), StepSchedule.load(job_dir))
     channels = [doc["inputs"].index(target)] if target in doc["inputs"] else None
     return model.predict(ws, idx, {"target_channels": channels})
 
@@ -856,7 +865,7 @@ def run_final_test(exp_dir: Path, paths: LabPaths, *, device: str, scope: str = 
             t = scaler.columns.index(target)
             y_true = scaler.inverse(ws.y.cpu().numpy()[rows], [t])
             metrics = regression_metrics(y_true, scaler.inverse(pred, [t]), rows=rows, bundle=test_bundle,
-                                         horizons_seconds=cfg.horizon_labels)
+                                         horizons_seconds=cfg.horizon_labels, ends=ws.ends_np)
             (job_dir / "metrics_test.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1))
             rows_out.append({"target": target, "label": label, "model": job.model, "seed": job.seed,
                              "is_baseline": job.model == cfg.baseline, "unit": units.get(target, ""),
