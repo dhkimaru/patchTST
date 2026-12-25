@@ -856,6 +856,11 @@ def test_forecast_comparisons_run_and_are_scored_on_the_same_rows(lab, tmp_path)
     assert docs[1]["data"]["sample_seconds"] == 0.5 and docs[2]["data"]["region"] == "cycle"
     assert docs[3]["models"][0]["params"]["plan"] is True and "plan" not in docs[0]["models"][0]["params"]
     assert docs[0]["study"] == "hpo_fcx:VG11" and docs[0]["models"][0]["params"]["d_model"] == 8
+    # 교차검증 묶음마다 한 실험 (P3 교차검증): the fold's split, its name and the fold in the run's fcx block
+    folded = hpo.fcx_docs(spec, paths, variants=["05"], use_best=False, seeds=[1, 2], folds=[1, 2])
+    assert [d["name"] for d in folded] == ["fcx_VG11_cur_cv1_05", "fcx_VG11_cur_cv2_05"]
+    assert [d["data"]["split"] for d in folded] == [hpo.CV_SPLITS.format(1), hpo.CV_SPLITS.format(2)]
+    assert folded[1]["fcx"] == {"variant": "05", "setting": "cur", "fold": 2} and "교차검증 2" in folded[1]["description"]
     assert hpo.request_label({"name": "fcx_VG11_cur_05"}) == ("0.5초 비교", None)
     assert hpo.request_label({"name": "fcx_VG11_best_cv2_plan"}) == ("미래 step 계획", None)
     assert hpo.fcx_parts("fcx_MFCMon_L.POS_best_cv3_05cyc") == {"target": "MFCMon_L.POS", "tag": "best", "fold": 3,
@@ -876,15 +881,17 @@ def test_forecast_comparisons_run_and_are_scored_on_the_same_rows(lab, tmp_path)
         exp_dir = next((paths.work_root / "experiments" / d["name"]).iterdir())
         jobs = [j for j in json.loads((exp_dir / "jobs.json").read_text()) if j["label"] == "patchtst_cur"]
         windows[d["name"]] = len(pd.read_parquet(exp_dir / "jobs" / jobs[0]["job_id"] / "predictions_val.parquet"))
-    half, one = unit["half"], unit["one"]
+    half, one, bins = unit["half"], unit["one"], unit["bins"]
     # every 1 s window found the raw row it ends on, the run with the gap too, and the 0.5 s window ending there
     assert half["one_dropped"] == 0 and half["runs"] == 2 and half["windows"] == windows["fcx_VG11_cur_1s"]
     assert windows["fcx_VG11_cur_05"] > 1.9 * windows["fcx_VG11_cur_1s"] and half["in_dropped"] == 0
     assert 0 < half["in_share"] < 1 and set(half["variants"]) == {"1s", "05", "05cyc"}
     assert one["windows"] == windows["fcx_VG11_cur_1s"] == windows["fcx_VG11_cur_plan"]
-    for block in (half, one):
+    for block in (half, one, bins):
         for v in block["variants"].values():
             assert v["seeds"] == [1, 2] and all(x > 0 for x in v["all"])
+    # on the 1 s values: the windows whose 0.5 s window one raw row earlier exists too (a run's first row has none)
+    assert set(bins["variants"]) == {"1s", "05bin"} and half["windows"] - 4 <= bins["windows"] <= half["windows"]
     # 사이클 전용 differs from 0.5초 원본 inside the cycles only
     assert half["variants"]["05cyc"]["out"] == half["variants"]["05"]["out"]
     assert half["variants"]["05cyc"]["in"] != half["variants"]["05"]["in"]
@@ -898,11 +905,13 @@ def test_forecast_comparisons_run_and_are_scored_on_the_same_rows(lab, tmp_path)
     assert [(r["title"], r["setting"], r["unit"]) for r in rows] == [("VG11", "지금 설정", "Torr")]
     assert {c["state"] for c in rows[0]["cells"].values()} <= {"better", "worse", "same"}
     assert all(c["in_change"] is not None and c["out_change"] is not None for c in rows[0]["cells"].values())
-    svg = oc.fcx_grid(rows, ops.FCX_WORDS)
-    assert "0.5초 원본" in svg and "미래 step 계획값" in svg and "오차 1초" in svg and "Torr" in svg
+    svg = oc.fcx_grid(rows, ops.FCX_COLUMNS)
+    assert "0.5초 원본 · 0.5초 값으로 잼" in svg and "0.5초 원본 · 1초 값으로 잼" in svg and "미래 step 계획값" in svg
+    assert "오차 1초" in svg and "Torr" in svg and pairs.fcx_change(found, "05bin")["basis"] == "validation"
     assert "사이클 안" in svg and ", 밖 " in svg  # P3 works inside the cycles, N2 mostly outside: both on hover
     card = ops.z_fcx({"pairs": {"fcx": {"VG11|cur": found}}, "requests": []})
-    assert "미래값 예측 방식 비교" in card and "칸 3 / 3 끝남" in card and "모두 끝남" in card
+    assert "미래값 예측 방식 비교" in card and "칸 4 / 4 끝남" in card and "모두 끝남" in card
+    assert "0.5초 원본 (1초 값)" in text
 
 
 def test_cv_candidates_are_confirmed_gains_without_a_check(lab, tmp_path, monkeypatch):  # noqa: F811

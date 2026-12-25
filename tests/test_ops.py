@@ -334,8 +334,9 @@ def test_forecast_comparisons_from_the_report_to_the_queue(study_lab, lab, tmp_p
         minutes = {n: q["estimate_minutes"] for n, q in queued.items()}
         # on cpu the 4 seeds train one after another: 4 rounds of the record's 10 minutes, times the way's factor
         assert minutes["fcx_TempAct_C_cur_1s"] == pytest.approx(40.0)
-        assert minutes["fcx_TempAct_C_cur_05"] == pytest.approx(60.0)
-        assert minutes["fcx_TempAct_C_cur_plan"] == pytest.approx(42.0)
+        assert minutes["fcx_TempAct_C_cur_05"] == pytest.approx(40.0 * hpo.FCX_TIME["05"])
+        assert minutes["fcx_TempAct_C_cur_plan"] == pytest.approx(40.0 * hpo.FCX_TIME["plan"])
+        assert not any(q.get("estimate_wall") for q in queued.values())  # none of them ran before
         state = ops.gather(paths)
         zones = ops.zones(state, live=True)
         assert "온도 C 미래값 비교 (1초 기준 · 0.5초 원본 · 0.5초 사이클 전용 · 미래 step 계획값) · 4건" in zones["launch-queue"]

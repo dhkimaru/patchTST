@@ -59,6 +59,10 @@ ACTION_CLASS = {"cv_check": "o-cv", "studies": "o-search", "top": "o-confirm", "
 KIND_SHORT = {"극한 탐색": "탐색", "상위 5개 확정": "확정", "교차검증 확인": "교차검증", "재현 확인": "재현 확인",
               "전파 확인": "전파", "신호 묶음 빼기": "신호 빼기"}
 FCX_WORDS = {"1s": "1초 기준", "05": "0.5초 원본", "05cyc": "0.5초 사이클 전용", "plan": "미래 step 계획값"}
+# the comparison grid's columns: 0.5초 원본 scored twice, on the raw 0.5 s values and on the 1 s values (the 1 s
+# model's own task, where the detail a 1 s bin cannot show does not count)
+FCX_COLUMNS = {"05": "0.5초 원본 · 0.5초 값으로 잼", "05bin": "0.5초 원본 · 1초 값으로 잼", "05cyc": "0.5초 사이클 전용",
+               "plan": "미래 step 계획값"}
 FCX_STATES = {"better": "좋아짐", "worse": "나빠짐", "same": "차이 작음", "run": "진행 중", "wait": "대기", "calc": "계산 중",
               "fail": "실패", "none": "안 넣음"}
 OUTCOME_DOT = {"good": "good", "warn": "warn", "run": "run", "bad": "bad"}
@@ -568,12 +572,13 @@ def z_fcx(state: dict[str, Any]) -> str:
             else st("good", "모두 끝남") if cells and all(c in ("better", "worse", "same") for c in cells)
             else st("", "계산 중") if "calc" in cells else st("", "넣을 것 있음"))
     done = sum(1 for c in cells if c in ("better", "worse", "same"))
-    body = (f'<div class="o-fig o-wide">{oc.fcx_grid(rows, FCX_WORDS)}</div>'
+    body = (f'<div class="o-fig o-wide">{oc.fcx_grid(rows, FCX_COLUMNS)}</div>'
             + legend([("o-k-drop", "좋아짐"), ("o-k-worse", "나빠짐"), ("o-k-cell", "차이 작음"),
                       ("o-k-cell o-k-dash", "대기 · 진행 중"), ("o-k-text", "- 안 넣음")]))
-    sub = (f"{chip} <span>칸 {done} / {len(cells)} 끝남 · 칸 = 같은 설정·seed 4개의 1초 실험 대비 오차 변화 (검증 run) · "
-           "0.5초 방식은 0.5초 원본 값으로, 계획값은 1초 값으로 잼 · 기준 ±max(5%, seed 편차 2배) 안이면 차이 작음 · "
-           "칸에 마우스를 올리면 오차값</span>")
+    sub = (f"{chip} <span>칸 {done} / {len(cells)} 끝남 · 칸 = 같은 설정·seed 4개의 1초 실험 대비 오차 변화 "
+           "(검증 run, 교차검증을 넣으면 5묶음 평균) · 0.5초 원본은 두 번 잼: 0.5초 값 (1초 묶음이 못 담는 세부까지 셈) · "
+           "1초 값 (0.5초 예측 두 행의 평균, 1초 모델과 같은 과제) · 계획값은 1초 값으로 잼 · "
+           "기준 ±max(5%, seed 편차 2배) 안이면 차이 작음 · 칸에 마우스를 올리면 오차값</span>")
     return card(f'{title} <span class="o-cnt">대상 {len(rows)}개</span>', body, sub=sub)
 
 

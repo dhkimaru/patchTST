@@ -276,3 +276,38 @@ def test_one_second_rows_follow_the_decision():
     assert adopted["change"] == pytest.approx(-20.0) and adopted["basis"] == "cv" and adopted["potential"] is None
     unchecked = {**study, "name": "tc_sp_TempAct_U", "target": "TempAct_U", "spread": True, "cv": None, "top": None}
     assert board.pair_changes([unchecked], None, {"pairs": {}}) == []  # a spread shows once its folds are in
+    held = {**study, "name": "tc_sp_TempAct_L", "target": "TempAct_L", "spread": True, "decision": {"kind": "hold"}}
+    assert [i["label"] for i in board.pair_changes([held], None, {"pairs": {}})] == ["온도 L (1초)"]
+    own = {**study, "name": "tl", "target": "TempAct_L", "cv": None, "top": None}  # searched on its own: one row
+    rows = board.pair_changes([held, own], None, {"pairs": {}})
+    assert len(rows) == 1 and "설정 전파" not in rows[0]["tip"]
+
+
+def test_half_second_forecasts_are_also_scored_on_the_one_second_bins():
+    """0.5초 원본 on the 1 s values (05bin): the raw values alternate 10, 11, so each 1 s bin is 10.5. The 1 s model
+    is off by 0.3 on every bin; the 0.5 s model is off by +0.2 on even raw rows and -0.2 on odd ones, so its two
+    rows average to the bin exactly. On the raw rows the 1 s model, writing its bin value for the raw row, is off by
+    0.2 like the 0.5 s model: the comparison on raw values would call them equal."""
+
+    def raw(r: int) -> float:
+        return 10.0 + (r % 2)
+
+    run = 3 << 32
+    rows = np.arange(2, 40)  # 0.5 s windows ending with raw row r, forecasting raw row r + 2 (1 s ahead)
+    half = pairs.Table(run | rows, np.zeros(len(rows), bool), (1.0,),
+                       np.array([[raw(r + 2)] for r in rows]),
+                       np.array([[raw(r + 2) + (0.2 if r % 2 == 0 else -0.2)] for r in rows]))
+    bins = np.arange(1, 19)  # 1 s windows ending with bin b (raw rows 2b, 2b+1), forecasting bin b + 1
+    truth = np.array([[(raw(2 * b + 2) + raw(2 * b + 3)) / 2] for b in bins])
+    one = pairs.Table(run | bins, np.zeros(len(bins), bool), (1.0,), truth, truth + 0.3)
+
+    scored = pairs.fcx_bins({42: one}, {42: half})
+    assert scored["windows"] == len(bins) and scored["runs"] == 1 and scored["horizons"] == [1.0]
+    assert scored["variants"]["1s"]["all"] == [pytest.approx(0.3)]
+    assert scored["variants"]["05bin"]["all"] == [pytest.approx(0.0, abs=1e-12)]
+    on_raw = pairs.fcx_half({42: one}, {42: half}, {})
+    assert on_raw["variants"]["1s"]["all"] == [pytest.approx(0.2)] == on_raw["variants"]["05"]["all"]
+    unit = {"bins": {**scored, "variants": {"1s": {"seeds": [42, 43], "all": [0.3, 0.31]},
+                                            "05bin": {"seeds": [42, 43], "all": [0.1, 0.11]}}}}
+    change = pairs.fcx_unit_change(unit, "05bin")
+    assert change["change"] == pytest.approx((0.105 / 0.305 - 1) * 100) and change["seeds"] == 2

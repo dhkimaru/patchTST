@@ -7,8 +7,8 @@ cumulative records (``enqueue_from``), so the saturation curve starts where the 
 - 가상 센서 0.5 s 조합: the process-wide model (base g1_virtual_sensor_res05) is searched on the MAE outside the
   ALD cycles and the cycle-only model (g1_virtual_sensor_res05_cycleonly) on the MAE inside them. The pair's MAE is
   the row-weighted sum of the two parts, so the two searches together optimize the pair.
-  Targets: NH3, 밸브 29, DCS, APC, VG11, P.POS, R.PWR.
-- 가상 센서 1 s (base g1_virtual_sensor): 온도 C, 매처 L.POS (12-20 추가).
+  Targets: NH3, 밸브 29, DCS, APC, VG11, P.POS, R.PWR. Only the cycle-only model: N2-1, 밸브 89 (12-25 추가).
+- 가상 센서 1 s (base g1_virtual_sensor): 온도 C, 매처 L.POS (12-20 추가), 온도 L · U · CL (12-25 추가).
 
     python scripts/hpo_studies.py            # → configs/hpo/x1_*.yaml (overwrites)
     ald-queue submit configs/hpo/x1_vs_nh3_cycle.yaml
@@ -91,7 +91,14 @@ VS_COMMON = {
 }
 VS_PAIR = {"nh3": "MFCMon_NH3", "v29": "ValveAct_29", "dcs": "MFCMon_DCS", "apc": "APCValveMon", "vg11": "VG11",
            "ppos": "MFCMon_P.POS", "rpwr": "AUXMon_R.PWR"}
-VS_1S = {"tempc": "TempAct_C", "lpos": "MFCMon_L.POS"}  # L.POS added 12-20: the weakest virtual sensor not yet searched
+# L.POS added 12-20: the weakest virtual sensor not yet searched. 온도 L · U · CL added 12-25: 온도 C's searched
+# setting did not carry over to them (설정 전파 held: L 0/5 folds better, U 1/5, CL 3/5), so each is searched itself.
+VS_1S = {"tempc": "TempAct_C", "lpos": "MFCMon_L.POS", "templ": "TempAct_L", "tempu": "TempAct_U",
+         "tempcl": "TempAct_CL"}
+# N2-1 · 밸브 89 added 12-25: the NH3 and 밸브 29 cycle-only settings did not carry over (설정 전파 held: N2-1 2/5
+# folds better, 밸브 89 3/5). Only the cycle-only model is searched: for gas and valve targets nearly all of the pair's
+# error is inside the cycles, so the process-wide model hardly changes it.
+VS_CYCLE = {"n21": "MFCMon_N2-1", "v89": "ValveAct_89"}
 
 
 def study(name: str, target: str, base: str, objective: str, common: dict, ref_experiment: str,
@@ -126,6 +133,10 @@ def main() -> None:
         docs.append(study(f"x1_vs_{key}_full", target, "g1_virtual_sensor_res05", "mae_other", VS_COMMON,
                           "g1_virtual_sensor_res05",
                           f"가상 센서 {target} 0.5초 공정 전체 모델: 사이클 밖 MAE 기준 극한 탐색"))
+        docs.append(study(f"x1_vs_{key}_cycle", target, "g1_virtual_sensor_res05_cycleonly", "mae", VS_COMMON,
+                          "g1_virtual_sensor_res05_cycleonly",
+                          f"가상 센서 {target} 0.5초 사이클 전용 모델: 사이클 안 MAE 기준 극한 탐색"))
+    for key, target in VS_CYCLE.items():
         docs.append(study(f"x1_vs_{key}_cycle", target, "g1_virtual_sensor_res05_cycleonly", "mae", VS_COMMON,
                           "g1_virtual_sensor_res05_cycleonly",
                           f"가상 센서 {target} 0.5초 사이클 전용 모델: 사이클 안 MAE 기준 극한 탐색"))

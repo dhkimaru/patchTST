@@ -448,7 +448,7 @@ class Lab:
         if unknown:
             raise launch.LaunchError("탐색 설정이 없습니다: " + ", ".join(unknown))
         active = self.cv_active()
-        ledger = self.ledger()
+        ledger, requests = self.ledger(), self.requests_all()
         built, skipped = [], []
         for name in names:
             if name in active:
@@ -460,30 +460,45 @@ class Lab:
             except ValueError as exc:  # StudyError, LaunchError: this study only
                 skipped.append(_named(name, exc))
                 continue
-            built.append((name, docs, hpo.record_run(spec, self.paths, ledger=ledger) or {}))
+            row = hpo.record_run(spec, self.paths, ledger=ledger) or {}
+            built.append((name, docs, row, {t: hpo.setting_minutes(requests, name, t) for t in ("cur", "best")}))
         if not built:
             raise launch.LaunchError("넣을 교차검증이 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
-        return {"ids": self.submit_checks(built, gpus, hold), "studies": [n for n, _, _ in built], "skipped": skipped}
+        return {"ids": self.submit_checks(built, gpus, hold), "studies": [b[0] for b in built], "skipped": skipped}
 
-    def submit_checks(self, built: list[tuple[str, list[dict[str, Any]], dict[str, Any]]], gpus: str,
-                      hold: float) -> list[str]:
+    def requests_all(self) -> list[dict[str, Any]]:
+        """Every request, the ones taken off the list too (they ran): what the measured run times are read from."""
+
+        return launch.list_requests(self.paths.work_root, include_hidden=True)
+
+    def estimate(self, record: dict[str, Any], *, wall: float | None, fit: Any, rounds: int, factor: float = 1.0) -> None:
+        """Write a queued request's expected minutes: ``rounds`` rounds as long as the same setting took before
+        (``wall``, marked so the queue takes it as it is), else the record's training time (``fit``, the queue
+        corrects it by how long finished requests took against their estimates)."""
+
+        folder = launch.queue_dir(self.paths.work_root) / record["id"]
+        if wall is not None:
+            launch.update_request(folder, estimate_minutes=round(float(wall) * rounds, 2), estimate_wall=True)
+        elif fit is not None and math.isfinite(float(fit)):
+            launch.update_request(folder, estimate_minutes=round(float(fit) * factor * rounds, 2))
+
+    def submit_checks(self, built: list[tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, float | None]]],
+                      gpus: str, hold: float) -> list[str]:
         """Queue fold experiments (교차검증, 설정 전파), each with its expected time: the seeds train side by side,
-        about one record training each."""
+        each setting as long as it took before (``built``'s last item, per tag), else about one record training."""
 
         from . import hpo
 
-        records = launch.submit_docs(self.paths.work_root, [d for _, docs, _ in built for d in docs], gpus=gpus,
+        records = launch.submit_docs(self.paths.work_root, [d for b in built for d in b[1]], gpus=gpus,
                                      report=False, data_root=self.paths.data_root, source="dashboard",
                                      hold_seconds=hold)
         place = 0
-        for _, docs, row in built:
-            fit = row.get("fit_minutes")
+        for _, docs, row, walls in built:
             for doc in docs:
                 record = records[place]
                 place += 1
-                if fit is not None and math.isfinite(float(fit)):
-                    launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
-                                          estimate_minutes=round(float(fit) * -(-len(doc["seeds"]) // hpo._workers(gpus)), 2))
+                self.estimate(record, wall=walls.get(str(doc["name"]).rsplit("_", 1)[-1]), fit=row.get("fit_minutes"),
+                              rounds=-(-len(doc["seeds"]) // hpo._workers(gpus)))
         return [r["id"] for r in records]
 
     def active_names(self) -> set[str]:
@@ -500,7 +515,7 @@ class Lab:
 
         files = {p.stem: p for p in hpo.study_files()}
         active = self.active_names()
-        ledger = self.ledger()
+        ledger, requests = self.ledger(), self.requests_all()
         built, skipped = [], []
         for name in names:
             parts = hpo.spread_parts(name)
@@ -517,10 +532,13 @@ class Lab:
             except ValueError as exc:  # StudyError, LaunchError: this target only
                 skipped.append(_named(name, exc))
                 continue
-            built.append((parts["name"], docs, row))
+            walls = {t: hpo.setting_minutes(requests, parts["name"], t) for t in ("cur", "best")}
+            if walls["best"] is None:  # the new setting is the study's: as long as it took on the study's own target
+                walls["best"] = hpo.setting_minutes(requests, parts["source"], "best")
+            built.append((parts["name"], docs, row, walls))
         if not built:
             raise launch.LaunchError("넣을 설정 전파가 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
-        return {"ids": self.submit_checks(built, gpus, hold), "names": [n for n, _, _ in built], "skipped": skipped}
+        return {"ids": self.submit_checks(built, gpus, hold), "names": [b[0] for b in built], "skipped": skipped}
 
     def ablation_queue(self, names: list[str], gpus: str, *, hold: float = 0) -> dict[str, Any]:
         """Queue 2단계 P1 of the named studies: one request each (the record's input set and the same set without
@@ -531,8 +549,8 @@ class Lab:
         files = {p.stem: p for p in hpo.study_files()}
         decided = {k: e["kind"] for k, e in board.current_decisions(board.decision_log(self.paths.work_root)).items()}
         active = self.active_names()
-        ledger = self.ledger()
-        docs, rows, skipped = [], [], []
+        ledger, requests = self.ledger(), self.requests_all()
+        docs, rows, walls, skipped = [], [], [], []
         for name in names:
             if name not in files:
                 skipped.append(f"탐색 설정이 없습니다: {name}")
@@ -551,16 +569,17 @@ class Lab:
                 skipped.append(_named(name, exc))
                 continue
             rows.append(hpo.record_run(spec, self.paths, ledger=ledger) or {})
+            # a round as long as the setting took before: its earlier P1, else its cross-validation runs
+            wall = hpo.round_minutes(requests, re.escape(f"{name}{hpo.ABLATION_SUFFIX}"))
+            walls.append(hpo.setting_minutes(requests, name, "best" if decided[name] == "adopt" else "cur")
+                         if wall is None else wall)
         if not docs:
             raise launch.LaunchError("넣을 신호 묶음 빼기가 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
         records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=False, data_root=self.paths.data_root,
                                      source="dashboard", hold_seconds=hold)
-        for record, row in zip(records, rows):  # the jobs share the GPUs; the baseline job is short
-            fit = row.get("fit_minutes")
-            if fit is not None and math.isfinite(float(fit)):
-                rounds = -(-max(1, int(record.get("n_jobs") or 1) - 1) // hpo._workers(gpus))
-                launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
-                                      estimate_minutes=round(float(fit) * rounds, 2))
+        for record, row, wall in zip(records, rows, walls):  # the jobs share the GPUs; the baseline job is short
+            self.estimate(record, wall=wall, fit=row.get("fit_minutes"),
+                          rounds=-(-max(1, int(record.get("n_jobs") or 1) - 1) // hpo._workers(gpus)))
         return {"ids": [r["id"] for r in records], "studies": [d["name"] for d in docs], "skipped": skipped}
 
     def fcx_queue(self, items: list[dict[str, Any]], gpus: str, *, hold: float = 0) -> dict[str, Any]:
@@ -573,8 +592,8 @@ class Lab:
 
         files = {p.stem: p for p in hpo.study_files()}
         active = self.active_names()
-        ledger = self.ledger()
-        docs, fits, skipped = [], [], []
+        ledger, requests = self.ledger(), self.requests_all()
+        docs, fits, walls, skipped = [], [], [], []
         for item in items:
             target, tag = str(item["target"]), str(item["tag"])
             wanted: dict[int | None, list[str]] = {}
@@ -600,16 +619,19 @@ class Lab:
                 continue
             docs += built
             fits += [row.get("fit_minutes")] * len(built)
+            measured: dict[str, float | None] = {}  # a round of each way, as long as it took before
+            for doc in built:
+                way = str((doc.get("fcx") or {}).get("variant"))
+                if way not in measured:
+                    measured[way] = hpo.fcx_minutes(requests, target, tag, way, item.get("study"))
+                walls.append(measured[way])
         if not docs:
             raise launch.LaunchError("넣을 미래값 비교가 없습니다" + (": " + " / ".join(skipped) if skipped else ""))
         records = launch.submit_docs(self.paths.work_root, docs, gpus=gpus, report=False, data_root=self.paths.data_root,
                                      source="dashboard", hold_seconds=hold)
-        for record, doc, fit in zip(records, docs, fits):  # the seeds train side by side
-            if fit is not None and math.isfinite(float(fit)):
-                factor = hpo.FCX_TIME.get(str((doc.get("fcx") or {}).get("variant")), 1.0)
-                rounds = -(-len(doc["seeds"]) // hpo._workers(gpus))
-                launch.update_request(launch.queue_dir(self.paths.work_root) / record["id"],
-                                      estimate_minutes=round(float(fit) * factor * rounds, 2))
+        for record, doc, fit, wall in zip(records, docs, fits, walls):  # the seeds train side by side
+            self.estimate(record, wall=wall, fit=fit, rounds=-(-len(doc["seeds"]) // hpo._workers(gpus)),
+                          factor=hpo.FCX_TIME.get(str((doc.get("fcx") or {}).get("variant")), 1.0))
         return {"ids": [r["id"] for r in records], "names": [d["name"] for d in docs], "skipped": skipped}
 
     def hpo_cvcheck(self, form: dict[str, Any]) -> dict[str, Any]:

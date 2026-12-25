@@ -89,6 +89,66 @@ def test_estimates_follow_how_long_finished_requests_really_took():
     assert plan[0]["end_at"] == "2026-12-20T21:13" and "1.3" in plan[0]["basis"]
 
 
+def test_estimates_take_the_time_the_same_setting_took_before(monkeypatch):
+    """A setting that ran before is timed by how long it took a round (each GPU one job), overheads included, and the
+    queue takes that as it is; the record's training time and the queue's correction are the fallback (12-24: the
+    adopted APC forecast setting took 69 min where its record's training time said 20)."""
+
+    monkeypatch.setenv("GPUS", "0,1,2,3")
+
+    def ran(name, minutes, *, jobs=4, gpus="0,1,2,3", **extra):
+        start = datetime(2026, 12, 23, 10, 0)
+        return {"id": name, "name": name, "status": "done", "n_jobs": jobs, "gpus": gpus, "started": start.isoformat(),
+                "finished": (start + timedelta(minutes=minutes)).isoformat(), **extra}
+
+    requests = [ran("fa_cv1_best", 66), ran("fa_cv2_best", 70), ran("fa_cv3_best", 72), ran("fa_cv1_cur", 20),
+                ran("fa_top2", 50), ran("fb_top1", 30), ran("fb_top3", 34), ran("fa_p1", 300, jobs=21),
+                ran("fa_cv4_best", 500, smoke=True), ran("fa_cv5_best", 500, undone=True),
+                ran("fcx_VG11_best_05", 25), ran("fcx_VG11_best_cv1_1s", 20), ran("fcx_TempAct_U_cur_1s", 18)]
+    assert hpo.request_minutes({"status": "running", "started": "2026-12-23T10:00:00"}) is None
+    assert hpo.setting_minutes(requests, "fa", "best") == pytest.approx(70.0)  # median of its folds; smoke, undone out
+    assert hpo.setting_minutes(requests, "fa", "cur") == pytest.approx(20.0)
+    assert hpo.setting_minutes(requests, "fb", "best") == pytest.approx(32.0)  # no folds yet: its top-5 confirmation
+    assert hpo.setting_minutes(requests, "fb", "cur") is None
+    assert hpo.round_minutes(requests, "fa_p1") == pytest.approx(60.0)  # 20 jobs side by side on 4 GPUs: 5 rounds
+    assert hpo.round_minutes([ran("x_cv1_cur", 40, gpus="0,1")], r"x_cv\d+_cur") == pytest.approx(20.0)  # 2 rounds
+    # forecast comparisons: the same way before, else its 1 s reference, else the study's folds, times the way's factor
+    assert hpo.fcx_minutes(requests, "VG11", "best", "05") == pytest.approx(25.0)
+    assert hpo.fcx_minutes(requests, "VG11", "best", "plan") == pytest.approx(20.0 * hpo.FCX_TIME["plan"])
+    assert hpo.fcx_minutes(requests, "APCValveMon", "best", "05", "fa") == pytest.approx(70.0 * hpo.FCX_TIME["05"])
+    assert hpo.fcx_minutes(requests, "TempAct_L", "cur", "05") is None
+
+    # the proposals: a check takes each side as measured, P1 its earlier run, a comparison its way
+    forecast = {"task": "forecast", "base": "g1_forecast_params", "record": {"mean": 1.0, "fit_minutes": 20.0}}
+    gain = {"top": {"mean": 0.8, "label": "r1", "seeds": 3, "settings": 5}}
+    rows = [_row("fa", target="APCValveMon", **forecast, **gain), _row("fb", **gain)]
+    views = board.study_views(rows, [], {})
+    ctx = board.proposal_context(views, requests, [{"kind": "adopt", "target": "fa"}])
+    assert ctx["factor"] == 1.0  # none of these had an estimate
+    check = board.proposal_state({"action": {"kind": "cv_check", "studies": ["fb"]}}, ctx)
+    assert check["minutes"] == pytest.approx(5 * 6.0 + 5 * 32.0)  # current: the record's 6 min; new: as confirmed
+    p1 = board.proposal_state({"action": {"kind": "ablation", "studies": ["fa"]}}, ctx)
+    assert p1["ok"] is False  # it ran (fa_p1)
+    cmp = board.proposal_state({"action": {"kind": "fcx", "variants": ["05"], "targets": ["APCValveMon"],
+                                           "folds": [1]}}, ctx)
+    assert cmp["names"] == ["fcx_APCValveMon_best_cv1_1s", "fcx_APCValveMon_best_cv1_05"]
+    assert cmp["minutes"] == pytest.approx(70.0 * (1 + hpo.FCX_TIME["05"]))
+
+    # the queue: a measured estimate as it is, and left out of the correction the record-based ones get
+    def estimated(i, took, estimate, **extra):
+        return {**ran(f"e{i}_cv1_cur", took), "estimate_minutes": estimate, **extra}
+
+    finished = [estimated(0, 20, 10), estimated(1, 20, 10), estimated(2, 20, 10), estimated(3, 30, 30, estimate_wall=True)]
+    assert launch.estimate_factor(finished) == pytest.approx(2.0)
+    queued = [{"id": "q1", "name": "fa_cv4_best", "status": "queued", "created": "2026-12-23T20:00:00",
+               "estimate_minutes": 70.0, "estimate_wall": True},
+              {"id": "q2", "name": "fb_cv1_cur", "status": "queued", "created": "2026-12-23T20:00:01",
+               "estimate_minutes": 10.0}]
+    plan = hpo.queue_plan([], [*finished, *queued], datetime(2026, 12, 23, 21, 0))
+    assert plan[0]["end_at"] == "2026-12-23T22:10" and plan[0]["basis"] == "같은 설정이 실제로 걸린 시간으로 추정"
+    assert plan[1]["end_at"] == "2026-12-23T22:30" and "2.0" in plan[1]["basis"]
+
+
 def test_spread_and_p1_wait_for_each_studys_decision(monkeypatch):
     """설정 전파 goes target by target once the study it takes the setting from is adopted (a held study is not
     spread); P1 goes once its study is adopted or held. What is queued, running or done is not offered again."""
@@ -144,7 +204,9 @@ def test_forecast_comparisons_take_the_setting_in_use(monkeypatch):
                                              "fcx_APCValveMon_best_05cyc"]
     assert items["TempAct_C"]["names"] == ["fcx_TempAct_C_cur_05cyc"]  # 1s done, 05 running
     assert items["TempAct_U"]["study"] is None and items["TempAct_U"]["source"] == "fa"
-    assert state["requests"] == 10 and state["minutes"] == pytest.approx(40.0 * (1 + 1.5 + 1.2) * 3 + 40.0 * 1.2)
+    way = hpo.FCX_TIME
+    assert state["requests"] == 10 and state["minutes"] == pytest.approx(
+        40.0 * (1 + way["05"] + way["05cyc"]) * 3 + 40.0 * way["05cyc"])
     assert "결정을 기다리는 탐색" in state["note"]
     folds = board.proposal_state({"action": {**action, "targets": ["VG11"], "folds": [1, 2]}}, ctx)
     assert folds["names"][:3] == ["fcx_VG11_cur_cv1_1s", "fcx_VG11_cur_cv1_05", "fcx_VG11_cur_cv1_05cyc"]
@@ -153,7 +215,7 @@ def test_forecast_comparisons_take_the_setting_in_use(monkeypatch):
     assert board.ROLES[hpo.request_label({"name": "fcx_VG11_cur_plan"})[0]] == "compare"
     rows = board.fcx_rows(None, requests + [{"id": "q3", "name": "fcx_TempAct_C_cur_plan", "status": "failed"}])
     assert rows[0]["title"] == "온도 C" and {k: c["state"] for k, c in rows[0]["cells"].items()} == {
-        "05": "run", "05cyc": "none", "plan": "fail"}
+        "05": "run", "05bin": "run", "05cyc": "none", "plan": "fail"}  # 05bin is scored from the 0.5 s runs
     lines = board.schedule(views, [{**q, "started": "2026-12-22T01:00:00"} for q in requests], [],
                            datetime(2026, 12, 22, 2, 0))
     assert lines[-1]["title"] == "미래값 비교 (P3 · N2)" and lines[-1]["note"] == "진행 중 · 1 / 2 끝남"

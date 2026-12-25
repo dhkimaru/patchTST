@@ -1000,10 +1000,12 @@ def estimate_factor(requests: list[dict[str, Any]], *, last: int = 20, least: in
     finished requests, kept within 1 to 3 (1 until ``least`` are known).
 
     Estimates count only the record's training time; loading the run data, the task baseline, evaluation and a new
-    setting that trains slower come on top (12-20: three cross-validation checks took 1.2~1.8 times their estimate)."""
+    setting that trains slower come on top (12-20: three cross-validation checks took 1.2~1.8 times their estimate).
+    Estimates measured on the same setting (``estimate_wall``) already hold all of that and are left out."""
 
     done = sorted((q for q in requests if q.get("status") == "done" and not q.get("undone") and not q.get("smoke")
-                   and q.get("estimate_minutes") and q.get("started") and q.get("finished")),
+                   and q.get("estimate_minutes") and not q.get("estimate_wall") and q.get("started")
+                   and q.get("finished")),
                   key=lambda q: str(q["finished"]), reverse=True)
     ratios: list[float] = []
     for q in done[:last]:

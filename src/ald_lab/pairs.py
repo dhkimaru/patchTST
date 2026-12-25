@@ -27,6 +27,10 @@ seeds and data) on the same windows (:func:`fcx_half`, :func:`fcx_one`):
   with a time gap (where the bins restart) is matched too; a window that matches no raw row is left out.
   사이클 전용 is the cycle-only model inside the ALD cycles (window end in a cycle) and the 0.5 s model outside, seed
   by seed.
+- 0.5초 원본 on the 1 s values (P3, ``05bin``, :func:`fcx_bins`): the raw rows hold detail no 1 s bin can show, so
+  the comparison above also counts what the 1 s grid cannot represent. Here the 0.5 s model forecasts the bin
+  instead: the mean of its forecasts from the window ending with ``r`` and the one before it (the bin's two raw
+  rows), scored like the 1 s model against the bin's true value. No new runs: the same 0.5 s predictions.
 - 미래 step 계획값 (N2): on the 1 s windows both runs have.
 
 Each run's seeds give the spread; a variant differs from the reference when the seed-mean change is beyond
@@ -66,7 +70,10 @@ UNITS = ("validation", *(f"cv{k}" for k in FOLDS))
 REGIONS = {"mae": "all", "mae_other": "other", "mae_cycle": "cycle"}  # the windows a study's objective scores
 REGION_WORDS = {"all": "전체", "other": "사이클 밖", "cycle": "사이클 안"}
 CACHE_FRAMES = 24
-FCX_BLOCKS = {"05": "half", "05cyc": "half", "plan": "one"}  # where each variant is scored against the 1 s runs
+FCX_BLOCKS = {"05": "half", "05bin": "bins", "05cyc": "half", "plan": "one"}  # where each is scored against the 1 s runs
+# the runs each block reads (the 1 s reference first, then the run that must exist for the block to be scored)
+FCX_MEMBERS = (("half", ("1s", "05", "05cyc")), ("bins", ("1s", "05")), ("one", ("1s", "plan")))
+FCX_LABELS = {"05": "0.5초 원본", "05bin": "0.5초 원본 (1초 값)", "05cyc": "0.5초 사이클 전용", "plan": "미래 step 계획값"}
 FCX_OFFSETS = (0, 1, 2, 3)  # raw rows dropped before a 1 s bin (one per earlier segment of odd length)
 FCX_MIN_PCT = 5.0  # a change inside max(5%, 2 seed SD) reads as no difference (the confirmation rule)
 
@@ -592,6 +599,49 @@ def fcx_half(one: dict[int, Table], half: dict[int, Table], cycle: dict[int, Tab
     return out
 
 
+def fcx_bins(one: dict[int, Table], half: dict[int, Table]) -> dict[str, Any] | None:
+    """P3 on the 1 s values (``05bin``), seed by seed: the 1 s runs (``one``) against the 0.5 s runs (``half``) on the
+    bin they forecast. The 0.5 s forecast of a bin is the mean of the forecasts of the window that ends with the
+    bin's raw row ``r`` (as matched by :func:`on_half_rows`) and of the window ending one row earlier: those two
+    forecast the target bin's two raw rows, and the earlier window has seen one raw row less than the 1 s window.
+    Both are scored against the bin's true value (the mean of its two raw rows), on the windows all runs have; inside
+    and outside the cycles by the window end."""
+
+    if not one or not half:
+        return None
+    base = half[min(half)]
+    tables = [*one.values(), *half.values()]
+    horizons = [h for h in base.seconds if all(h in t.seconds for t in tables)]
+    if not horizons:
+        return None
+    moved = {s: on_half_rows(t, base, horizons) for s, t in one.items()}
+    keys = base.keys
+    for t in half.values():
+        keys = np.intersect1d(keys, t.keys, assume_unique=True)
+        keys = keys[np.isin(keys - 1, t.keys)]  # the window one raw row earlier (a run's first row has none)
+    for k, _ in moved.values():
+        keys = np.intersect1d(keys, k, assume_unique=True)
+    if not len(keys):
+        return None
+
+    def cols(t: Table) -> list[int]:
+        return [t.seconds.index(h) for h in horizons]
+
+    truth = (base.true[_at(base, keys - 1)][:, cols(base)] + base.true[_at(base, keys)][:, cols(base)]) / 2
+    inside = base.in_cycle[_at(base, keys)]
+
+    def err(pred: np.ndarray) -> np.ndarray:
+        return np.abs(pred - truth).mean(axis=1)
+
+    one_err = [err(moved[s][1][np.searchsorted(moved[s][0], keys)]) for s in sorted(one)]
+    half_err = [err((t.pred[_at(t, keys - 1)][:, cols(t)] + t.pred[_at(t, keys)][:, cols(t)]) / 2)
+                for _, t in sorted(half.items())]
+    return {"windows": len(keys), "runs": len(np.unique(keys >> 32)), "in_share": float(inside.mean()),
+            "horizons": horizons,
+            "variants": {"1s": {"seeds": sorted(one), **_seed_values(one_err, inside)},
+                         "05bin": {"seeds": sorted(half), **_seed_values(half_err, inside)}}}
+
+
 def fcx_one(one: dict[int, Frame], other: dict[int, Frame], variant: str = "plan") -> dict[str, Any] | None:
     """N2 on one unit: the 1 s runs and the runs with the recipe plan, on the 1 s windows all have."""
 
@@ -808,8 +858,9 @@ def compute(paths: Any, old: dict[str, Any] | None = None, *, folder: Path | Non
 
 def _fcx(finder: Finder, cache: FrameCache, old: dict[str, Any], sigs: dict[str, str],
          stats: dict[str, int]) -> dict[str, Any]:
-    """Every forecast comparison (:func:`fcx_groups`) scored per unit: ``half`` (P3, on the 0.5 s values) once the
-    0.5 s runs exist, ``one`` (N2, on the 1 s windows) once the planned runs exist; unchanged units reused."""
+    """Every forecast comparison (:func:`fcx_groups`) scored per unit: ``half`` (P3, on the 0.5 s values) and
+    ``bins`` (P3, on the 1 s values) once the 0.5 s runs exist, ``one`` (N2, on the 1 s windows) once the planned
+    runs exist; unchanged blocks reused (a block added later is computed on the next refresh)."""
 
     old_sigs, out = old.get("signatures") or {}, {}
 
@@ -823,9 +874,10 @@ def _fcx(finder: Finder, cache: FrameCache, old: dict[str, Any], sigs: dict[str,
             files = {v: finder.fcx_jobs(n, group["target"], group["tag"]) for v, n in names.items()}
             if not files.get("1s"):
                 continue
-            result = {}
-            for block, members in (("half", ("1s", "05", "05cyc")), ("one", ("1s", "plan"))):
-                if not files.get("05" if block == "half" else "plan"):
+            result: dict[str, Any] = {}
+            loaded: dict[str, dict[int, Table]] = {}  # the 0.5 s blocks read the same prediction files once
+            for block, members in FCX_MEMBERS:
+                if not files.get(members[1]):
                     continue
                 sig_key = f"fcx|{key}|{unit}|{block}"
                 sig = _signature([(f"{v}:{s}", p) for v in members for s, p in (files.get(v) or {}).items()])
@@ -834,11 +886,15 @@ def _fcx(finder: Finder, cache: FrameCache, old: dict[str, Any], sigs: dict[str,
                     result[block] = before
                     stats["reused"] += 1
                 else:
-                    if block == "half":
-                        value = fcx_half(tables(files["1s"]), tables(files["05"]), tables(files.get("05cyc") or {}))
-                    else:
+                    if block == "one":
                         value = fcx_one({s: cache.get(p) for s, p in files["1s"].items()},
                                         {s: cache.get(p) for s, p in files["plan"].items()})
+                    else:
+                        for v in members:
+                            if v not in loaded:
+                                loaded[v] = tables(files.get(v) or {})
+                        value = (fcx_half(loaded["1s"], loaded["05"], loaded["05cyc"]) if block == "half"
+                                 else fcx_bins(loaded["1s"], loaded["05"]))
                     stats["computed"] += 1
                     if value is None:
                         continue
@@ -934,12 +990,11 @@ VERDICT_WORDS = {"better": "좋아짐", "worse": "나빠짐", "same": "차이 �
 def fcx_text(found: dict[str, Any]) -> list[str]:
     """The comparison runs' lines of the result file: per target, setting, unit and variant the two errors."""
 
-    from .hpo import FCX_VARIANTS
-
     if not found:
         return []
     out = ["", "## 미래값 예측 비교 (2단계 P3 · 3단계 N2): 1초 기준 대비, 같은 window · seed 평균",
-           "0.5초 방식은 0.5초 원본 값으로, 미래 step 계획값은 1초 값으로 잼. 기준 = max(5%, seed 편차 2배)."]
+           "0.5초 방식은 0.5초 원본 값으로, 미래 step 계획값은 1초 값으로 잼. 기준 = max(5%, seed 편차 2배).",
+           "0.5초 원본 (1초 값) = 같은 0.5초 예측을 1초 묶음 값으로 잼 (묶음의 두 행 예측 평균, 1초 모델과 같은 과제)."]
     for _, entry in sorted(found.items()):
         out.append(f"[{entry['target']}] {'채택한 설정' if entry['tag'] == 'best' else '지금 설정'}")
         for unit in UNITS:
@@ -948,11 +1003,11 @@ def fcx_text(found: dict[str, Any]) -> list[str]:
                 c = fcx_unit_change(u, variant) if u else None
                 if c:
                     band = "-" if c["band"] is None else f"±{c['band']:.1f}%"
-                    out.append(f"  {unit:<11}{FCX_VARIANTS[variant][3]:<12}1초 {_n(c['before'])} · 새 {_n(c['after'])} · "
+                    out.append(f"  {unit:<11}{FCX_LABELS[variant]:<14}1초 {_n(c['before'])} · 새 {_n(c['after'])} · "
                                f"{c['change']:+.1f}% (기준 {band}, seed {c['seeds']}개, window {c['windows']:,})")
         for variant in FCX_BLOCKS:
             c = fcx_change(entry, variant)
             if c:
                 basis = f"교차검증 평균 ({c['wins']}/5 묶음 나음)" if c["basis"] == "cv" else "검증 run"
-                out.append(f"  {FCX_VARIANTS[variant][3]}: {basis} {c['change']:+.1f}% · {VERDICT_WORDS[c['verdict']]}")
+                out.append(f"  {FCX_LABELS[variant]}: {basis} {c['change']:+.1f}% · {VERDICT_WORDS[c['verdict']]}")
     return out

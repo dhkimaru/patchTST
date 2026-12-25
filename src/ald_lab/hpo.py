@@ -1455,6 +1455,67 @@ def _workers(gpus: Any) -> int:
     return max(1, len([g for g in text.split(",") if g.strip()]))
 
 
+def request_minutes(q: dict[str, Any]) -> float | None:
+    """How long a finished request ran (minutes); None for one that did not finish, was taken back or was a smoke
+    run."""
+
+    if q.get("status") != "done" or q.get("undone") or q.get("smoke") or not q.get("started") or not q.get("finished"):
+        return None
+    try:
+        took = (datetime.fromisoformat(str(q["finished"])) - datetime.fromisoformat(str(q["started"])))
+    except (TypeError, ValueError):
+        return None
+    minutes = took.total_seconds() / 60
+    return minutes if minutes > 0 else None
+
+
+def round_minutes(requests: list[dict[str, Any]], pattern: str) -> float | None:
+    """The measured minutes of one round (each GPU training one job, side by side) of the finished requests whose
+    name matches ``pattern``: the median of each one's run time over its rounds (the task baseline is short and not
+    counted). None before one finished. The same setting on the same data takes about as long again, whatever was
+    estimated for it (12-24: the adopted APC forecast setting took 69 min a round where its record took 20)."""
+
+    match = re.compile(pattern)
+    values = []
+    for q in requests:
+        took = request_minutes(q)
+        if took is None or not match.fullmatch(str(q.get("name") or "")):
+            continue
+        jobs = max(1, int(q.get("n_jobs") or 1) - 1)
+        values.append(took / -(-jobs // _workers(q.get("gpus"))))
+    return float(np.median(values)) if values else None
+
+
+def setting_minutes(requests: list[dict[str, Any]], study: str, tag: str) -> float | None:
+    """One round of ``study``'s setting (``cur``: the record's, ``best``: the searched one) as measured: on its
+    cross-validation runs (``<study>_cv<k>_<tag>``), else for ``best`` on its top-5 confirmation (``<study>_top<k>``).
+    None when neither ran."""
+
+    found = round_minutes(requests, rf"{re.escape(study)}_cv\d+_{tag}")
+    if found is None and tag == "best":
+        found = round_minutes(requests, rf"{re.escape(study)}_top\d+")
+    return found
+
+
+def fcx_minutes(requests: list[dict[str, Any]], target: str, tag: str, variant: str,
+                study: str | None = None) -> float | None:
+    """One round of a forecast comparison run as measured: the same target, setting and way before (any fold), else
+    its 1 s reference times the way's factor (:data:`FCX_TIME`), else the study's cross-validation runs of that
+    setting (the 1 s reference is the setting as it is) times the factor. None when none ran."""
+
+    def runs(way: str) -> str:
+        return rf"fcx_{re.escape(target)}_{tag}(?:_cv\d+)?_{way}"
+
+    found = round_minutes(requests, runs(variant))
+    if found is not None:
+        return found
+    factor = FCX_TIME.get(variant, 1.0)
+    found = round_minutes(requests, runs(FCX_REFERENCE))
+    if found is None and study:
+        found = setting_minutes(requests, study, tag)
+    return None if found is None else found * factor
+
+
 def _live_info(spec: StudySpec, paths: LabPaths, request: dict[str, Any] | None) -> dict[str, Any]:
     """Counts, best, current setting, saturation and pace of one study straight from its journal."""
 
@@ -1598,6 +1659,9 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
                 same = paces.get(row.get("task", ""))
                 minutes = float(np.median(same or every)) * max(0, row["budget"] - row["finished"])
                 item["basis"] = "같은 과제 탐색의 속도로 계산" if same else "다른 과제 탐색의 속도를 빌린 추정"
+            elif q.get("estimate_minutes") is not None and q.get("estimate_wall"):
+                minutes = float(q["estimate_minutes"])  # measured on the same setting: overheads included
+                item["basis"] = "같은 설정이 실제로 걸린 시간으로 추정"
             elif q.get("estimate_minutes") is not None:
                 minutes = float(q["estimate_minutes"]) * factor
                 item["basis"] = "기록의 학습 시간으로 추정" + measured
@@ -2360,7 +2424,9 @@ FCX_VARIANTS: dict[str, tuple[float, str, bool, str]] = {
 FCX_REFERENCE = "1s"
 FCX_SEEDS = (42, 43, 44, 45)  # four seeds: one request fills the four GPUs and the seed spread is the yardstick
 FCX_BASE = "g1_forecast_params"  # whose targets are compared
-FCX_TIME = {"1s": 1.0, "05": 1.5, "05cyc": 1.2, "plan": 1.05}  # training time against the 1 s run (estimates only)
+# run time against the 1 s run, for estimates before a way ran for that target (12-24, 8 targets, seeds side by
+# side: 0.5초 원본 1.0~1.4 times, median 1.05; 사이클 전용 0.3~1.3, median 0.88; 계획값 0.8~1.05, median 1.0)
+FCX_TIME = {"1s": 1.0, "05": 1.1, "05cyc": 0.9, "plan": 1.0}
 _FCX_NAME = re.compile(r"^fcx_(?P<target>.+?)_(?P<tag>cur|best)(?:_cv(?P<fold>\d+))?_(?P<variant>1s|05cyc|05|plan)$")
 
 

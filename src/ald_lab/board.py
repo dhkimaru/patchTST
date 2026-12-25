@@ -39,6 +39,7 @@ STUDY_DECISIONS = ("adopt", "hold", "recheck")
 ACTIONS = ("cv_check", "studies", "experiments", "top", "spread", "ablation", "pairs", "fcx")
 CV_REQUESTS = 10  # one study's check: 5 folds × (current, best); a 설정 전파 target the same
 P1_JOBS = 20  # one study's P1: about 10 input sets × 2 seeds (the exact count is known when it is queued)
+CV_SEEDS = 3  # a check's request trains seeds 42 · 43 · 44 side by side (hpo.cv_check_docs)
 GPU_TEXT = re.compile(r"^(cpu|auto|\d+(,\d+)*)$")
 SHORT_NAMES = {"MFCMon_NH3": "NH3", "MFCMon_DCS": "DCS", "ValveAct_29": "밸브 29", "MFCMon_P.POS": "P.POS",
                "MFCMon_L.POS": "L.POS", "APCValveMon": "APC", "VG11": "VG11", "AUXMon_R.PWR": "R.PWR",
@@ -51,7 +52,8 @@ KIND_GROUPS = (("cycle", "가상 센서 · 0.5초 사이클 전용", "사이클 
 ROLES = {"극한 탐색": "search", "상위 5개 확정": "confirm", "교차검증 확인": "cv", "재현 확인": "refcheck",
          "전파 확인": "spread", "신호 묶음 빼기": "ablation", "0.5초 비교": "compare", "미래 step 계획": "compare",
          "1초 기준": "compare"}
-FCX_SHOWN = ("05", "05cyc", "plan")  # the variants of a forecast comparison, each against its 1 s reference
+FCX_SHOWN = ("05", "05bin", "05cyc", "plan")  # the ways of a forecast comparison, each against its 1 s reference
+FCX_RUN_OF = {"05bin": "05"}  # a way scored from another way's runs (0.5초 원본 on the 1 s values)
 
 
 # ----------------------------------------------------------------------------- files under work/lab/
@@ -669,7 +671,10 @@ def pair_changes(views: list[dict[str, Any]], ledger: pd.DataFrame | None,
             tip += f" · 결정 전 개선까지 {later['change']:+.1f}%"
         out.append({"label": label, "change": now["change"], "basis": now["basis"],
                     "potential": later["change"] if later else None, "tip": tip})
-    out += [item for item in (_one_second(v) for v in live if v["kind"] == "full1") if item]
+    # a 1 s target searched on its own (12-25: 온도 L · U · CL) shows its own study, not the 설정 전파 it replaced
+    own = {v["target"] for v in live if v["kind"] == "full1" and not v.get("spread")}
+    out += [item for item in (_one_second(v) for v in live if v["kind"] == "full1"
+                              and not (v.get("spread") and v["target"] in own)) if item]
     out.sort(key=lambda x: (x["change"] is None, min(x["change"] or 0.0, x["potential"] or 0.0), x["label"]))
     return out
 
@@ -874,7 +879,8 @@ def fcx_rows(measured: dict[str, Any] | None, requests: list[dict[str, Any]]) ->
         cells = {}
         for variant in FCX_SHOWN:
             change = fcx_change(entry, variant) if entry else None
-            status = mine.get(variant, []) + (mine.get(FCX_REFERENCE, []) if variant in mine else [])
+            run = FCX_RUN_OF.get(variant, variant)
+            status = mine.get(run, []) + (mine.get(FCX_REFERENCE, []) if run in mine else [])
             if change:
                 parts = {r: (fcx_change(entry, variant, r) or {}).get("change") for r in ("in", "out")}
                 cells[variant] = {**change, "state": change["verdict"] or "same", "in_change": parts["in"],
@@ -918,10 +924,15 @@ def proposal_context(views: list[dict[str, Any]], requests: list[dict[str, Any]]
             finished.add(str(q.get("name")))
     paces = [float((v.get("progress") or {}).get("per_trial_min")) for v in views
              if (v.get("progress") or {}).get("per_trial_min")]
+    by_base: dict[str, list[float]] = {}  # a new study trains like the finished ones on the same data
+    for v in views:
+        if (v.get("progress") or {}).get("per_trial_min") and v.get("base"):
+            by_base.setdefault(str(v["base"]), []).append(float(v["progress"]["per_trial_min"]))
     return {"views": {v["name"]: v for v in views if "name" in v}, "active": active, "finished": finished,
             "cv_active": cv_active, "cv_candidates": cv_candidates([v for v in views if "target" in v]),
             "adopted": any(e["kind"] == "adopt" for e in log), "pace": float(np.median(paces)) if paces else None,
-            "factor": estimate_factor(requests), "workers": _workers("auto"),
+            "paces": {b: float(np.median(v)) for b, v in by_base.items()},
+            "factor": estimate_factor(requests), "workers": _workers("auto"), "requests": requests,
             "decided": {k: e["kind"] for k, e in current_decisions(log).items()}, "pairs": measured}
 
 
@@ -933,6 +944,32 @@ def _fit(ctx: dict[str, Any], name: str) -> float | None:
         return float(fit) if fit is not None and math.isfinite(float(fit)) else None
     except (TypeError, ValueError):
         return None
+
+
+def _rounds(ctx: dict[str, Any], jobs: int) -> int:
+    return -(-max(1, int(jobs)) // max(1, int(ctx.get("workers") or 1)))
+
+
+def _check_minutes(ctx: dict[str, Any], name: str, source: str) -> float | None:
+    """One cross-validation check (5 folds × current and new setting, seeds side by side; ``name`` the study, or the
+    설정 전파 target with ``source`` its study): each side as long as the same setting took before
+    (:func:`ald_lab.hpo.setting_minutes`; a 전파's new setting is its study's), else the record's training time times
+    the queue's correction. None when neither is known."""
+
+    from .hpo import setting_minutes
+
+    requests, fit = ctx.get("requests") or [], _fit(ctx, source)
+    total = 0.0
+    for tag in ("cur", "best"):
+        wall = setting_minutes(requests, name, tag)
+        if wall is None and tag == "best" and name != source:
+            wall = setting_minutes(requests, source, "best")
+        if wall is None:
+            if fit is None:
+                return None
+            wall = fit * ctx.get("factor", 1.0)
+        total += wall * _rounds(ctx, CV_SEEDS) * (CV_REQUESTS // 2)
+    return total
 
 
 def _waiting_note(names: list[str], ctx: dict[str, Any], word: str) -> str:
@@ -973,9 +1010,8 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         want = ctx["cv_candidates"] if target in (None, "confirmed") else [str(n) for n in _as_list(target)]
         names = [n for n in want if n not in ctx["cv_active"] and not (ctx["views"].get(n) or {}).get("cv")]
         if names:
-            fits = [((ctx["views"].get(n) or {}).get("record") or {}).get("fit_minutes") for n in names]
-            known = [float(f) for f in fits if f is not None and math.isfinite(float(f))]
-            minutes = sum(known) * CV_REQUESTS * ctx.get("factor", 1.0) if len(known) == len(fits) else None
+            each = [_check_minutes(ctx, n, n) for n in names]
+            minutes = sum(m for m in each if m is not None) if None not in each else None
             return {**out, "ok": True, "names": names, "requests": CV_REQUESTS * len(names), "minutes": minutes}
         waiting = [n for n in want if n in ctx["cv_active"]]
         if waiting:
@@ -1001,8 +1037,11 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         if free:
             minutes = None
             if kind == "studies" and ctx["pace"]:
-                minutes = sum(ctx["pace"] * max(0, int((ctx["views"].get(n) or {}).get("budget", 0))
-                                                - int((ctx["views"].get(n) or {}).get("finished", 0))) for n in free)
+                minutes = 0.0
+                for n in free:
+                    v = ctx["views"].get(n) or {}
+                    pace = (ctx.get("paces") or {}).get(str(v.get("base") or ""), ctx["pace"])
+                    minutes += pace * max(0, int(v.get("budget", 0)) - int(v.get("finished", 0)))
             elif hours:
                 minutes = float(hours) * 60
             return {**out, "ok": True, "names": free, "requests": len(free) * (5 if kind == "top" else 1), "minutes": minutes}
@@ -1025,8 +1064,7 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                     done += 1
                 elif decided == "adopt":
                     free.append(name)
-                    fit = _fit(ctx, source)
-                    minutes.append(fit * CV_REQUESTS * ctx.get("factor", 1.0) if fit is not None else None)
+                    minutes.append(_check_minutes(ctx, name, source))
                 elif decided == "hold":
                     held += 1
                 else:
@@ -1043,9 +1081,7 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                 done += 1
             elif ctx["decided"].get(name) in ("adopt", "hold"):
                 free.append(name)
-                fit = _fit(ctx, name)
-                rounds = -(-P1_JOBS // max(1, int(ctx.get("workers") or 1)))
-                minutes.append(fit * rounds * ctx.get("factor", 1.0) if fit is not None else None)
+                minutes.append(_p1_minutes(ctx, name))
             else:
                 waiting.append(name)
         return _gated_state(free, minutes, len(free), busy, done, waiting, 0, ctx, out, "결정")
@@ -1066,18 +1102,44 @@ def proposal_state(p: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     return {**out, "status": str(p.get("status") or "참고")}
 
 
+def _p1_minutes(ctx: dict[str, Any], name: str) -> float | None:
+    """2단계 P1 of a study (about :data:`P1_JOBS` jobs side by side, with the adopted setting or the record's when
+    held): a round as long as that setting took before (its earlier P1, else its cross-validation runs), else the
+    record's training time times the queue's correction."""
+
+    from .hpo import ABLATION_SUFFIX, round_minutes, setting_minutes
+
+    requests = ctx.get("requests") or []
+    tag = "best" if ctx["decided"].get(name) == "adopt" else "cur"
+    wall = round_minutes(requests, re.escape(f"{name}{ABLATION_SUFFIX}"))
+    wall = setting_minutes(requests, name, tag) if wall is None else wall
+    if wall is None:
+        fit = _fit(ctx, name)
+        wall = None if fit is None else fit * ctx.get("factor", 1.0)
+    return None if wall is None else wall * _rounds(ctx, P1_JOBS)
+
+
 def _fcx_state(action: dict[str, Any], ctx: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
     """A forecast comparison proposal (``variants``, optional ``targets`` and ``folds``): per target the runs still to
     queue (``items``), a target waiting while its study runs or its confirmed gain is undecided. A target without a
     study takes its own record setting, seen from a forecast study of another target (``source``)."""
 
-    from .hpo import FCX_REFERENCE, FCX_SEEDS, FCX_TIME, fcx_name, fcx_targets
+    from .hpo import (
+        FCX_REFERENCE,
+        FCX_SEEDS,
+        FCX_TIME,
+        fcx_minutes,
+        fcx_name,
+        fcx_parts,
+        fcx_targets,
+    )
 
     variants = [str(v) for v in _as_list(action.get("variants"))]
     folds: list[int | None] = [int(f) for f in _as_list(action.get("folds"))] or [None]
     fits = [f for f in (_fit(ctx, n) for n, v in ctx["views"].items() if v.get("kind") == "forecast") if f is not None]
     typical = float(np.median(fits)) if fits else None
-    rounds = -(-len(FCX_SEEDS) // max(1, int(ctx.get("workers") or 1)))
+    rounds = _rounds(ctx, len(FCX_SEEDS))
+    requests = ctx.get("requests") or []
     items, free, minutes, waiting = [], [], [], []
     busy = done = 0
     for target in [str(t) for t in _as_list(action.get("targets"))] or fcx_targets():
@@ -1097,10 +1159,16 @@ def _fcx_state(action: dict[str, Any], ctx: dict[str, Any], out: dict[str, Any])
             continue
         fit = _fit(ctx, study) if study else None
         fit = typical if fit is None else fit
+        walls: dict[str, float | None] = {}  # one round of each way, as long as it took before (same target, setting)
         for n in todo:
             free.append(n)
-            minutes.append(None if fit is None else
-                           fit * FCX_TIME.get(n.rsplit("_", 1)[-1], 1.0) * rounds * ctx.get("factor", 1.0))
+            way = (fcx_parts(n) or {}).get("variant") or FCX_REFERENCE
+            if way not in walls:
+                walls[way] = fcx_minutes(requests, target, tag, way, study)
+            if walls[way] is not None:
+                minutes.append(walls[way] * rounds)
+            else:
+                minutes.append(None if fit is None else fit * FCX_TIME.get(way, 1.0) * rounds * ctx.get("factor", 1.0))
         items.append({"target": target, "tag": tag, "study": study, "source": source, "names": todo})
     # the 1 s reference runs are the same for every variant: two proposals checked together queue them once
     shared = {n: m for n, m in zip(free, minutes) if n.endswith(f"_{FCX_REFERENCE}")}
