@@ -515,6 +515,23 @@ def test_failed_trials_explain_themselves(lab, tmp_path, monkeypatch):  # noqa: 
     assert "실패 4: GPU 메모리 부족 2, 설정 조합 불가 1, 작업자 중단 1" in page and "trial 0" in page
 
 
+def test_a_finished_study_is_timed_by_its_mean_trial():
+    """12-26: the median trial (÷ workers) left out the long trials (a batch in pieces, up to the trial time limit), so
+    a new search on the same base was timed at about half of what searches really took."""
+
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    from optuna.trial import TrialState
+
+    trials = [SimpleNamespace(state=TrialState.COMPLETE, duration=timedelta(minutes=m), datetime_complete=None)
+              for m in (4, 4, 4, 40)] + [SimpleNamespace(state=TrialState.PRUNED, duration=timedelta(minutes=2),
+                                                         datetime_complete=None)]
+    pace = hpo.progress(trials, 10, workers=4, now=datetime(2026, 12, 26, 2, 0))
+    assert pace["per_trial_min"] == pytest.approx((4 + 4 + 4 + 40 + 2) / 5 / 4)  # 2.7, where the median said 1.0
+    assert pace["basis"] == "trial 5개 평균 ÷ 작업자 4" and pace["eta_at"] == "2026-12-26T02:13"  # 5 left × 2.7
+
+
 def test_dashboard_lists_studies_with_progress_and_end_times(lab, tmp_path, monkeypatch):  # noqa: F811
     from ald_lab.report.lab import hpo_html
     from ald_lab.server import Lab
@@ -541,7 +558,7 @@ def test_dashboard_lists_studies_with_progress_and_end_times(lab, tmp_path, monk
     assert rows["study_done"]["state"] == "done" and rows["study_done"]["finished"] == 2
     assert rows["study_next"]["state"] == "queued" and rows["study_next"]["request"] == ids[0]
     assert rows["study_next"]["end_at"] and status["queue_end"]  # from the pace of the finished study
-    assert rows["study_next"]["end_basis"].startswith("같은 과제")  # same task: not marked as borrowed
+    assert rows["study_next"]["end_basis"].startswith("같은 기준 실험")  # same base experiment: not marked as borrowed
     assert rows["study_next"]["place"] == 0 and status["queue"][0]["title"] == "극한 탐색 study_next"
     assert rows["study_new"]["state"] == "new" and status["states"]["done"] == 1
     doc = yaml.safe_load((paths.work_root / "queue" / ids[0] / "experiment.yaml").read_text(encoding="utf-8"))

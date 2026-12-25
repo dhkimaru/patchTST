@@ -89,6 +89,26 @@ def test_estimates_follow_how_long_finished_requests_really_took():
     assert plan[0]["end_at"] == "2026-12-20T21:13" and "1.3" in plan[0]["basis"]
 
 
+def test_a_new_study_is_timed_by_finished_studies_on_the_same_base():
+    """12-26: the queue timed the 1 s searches by every virtual-sensor search (about 3 hours each) where the proposal
+    card took the 1 s searches' own pace; both now take the pace on the same base experiment first."""
+
+    rows = [_row("fast", base="g1_vs_cycleonly", progress={"per_trial_min": 1.0}),
+            _row("slow", base="g1_vs_1s", progress={"per_trial_min": 2.0}),
+            _row("slower", base="g1_vs_1s", progress={"per_trial_min": 2.4}),
+            _row("new_1s", base="g1_vs_1s", state="new", finished=0, request="q1"),
+            _row("new_base", base="g1_vs_other", state="new", finished=10, request="q2")]
+    queued = [{"id": "q1", "kind": "hpo", "name": "new_1s", "status": "queued", "created": "2026-12-26T01:00:00"},
+              {"id": "q2", "kind": "hpo", "name": "new_base", "status": "queued", "created": "2026-12-26T01:01:00"}]
+    plan = hpo.queue_plan(rows, queued, datetime(2026, 12, 26, 2, 0))
+    assert plan[0]["basis"] == "같은 기준 실험 탐색의 속도로 계산" and plan[0]["end_at"] == "2026-12-26T07:30"  # 2.2 × 150
+    assert plan[1]["basis"] == "같은 과제 탐색의 속도로 계산"  # no finished study on its base: the task's median
+    assert plan[1]["end_at"] == "2026-12-26T12:10"  # 07:30 + 2.0 min × 140 trials left
+    views = board.study_views(rows, [], {})
+    card = board.proposal_state({"action": {"kind": "studies", "names": ["new_1s"]}}, board.proposal_context(views, [], []))
+    assert card["minutes"] == pytest.approx(2.2 * 150)  # the proposal card says the same
+
+
 def test_estimates_take_the_time_the_same_setting_took_before(monkeypatch):
     """A setting that ran before is timed by how long it took a round (each GPU one job), overheads included, and the
     queue takes that as it is; the record's training time and the queue's correction are the fallback (12-24: the

@@ -968,8 +968,9 @@ def _local(when: Any) -> datetime | None:
 def progress(trials: list[Any], budget: int, *, since: Any = None, workers: int | None = None,
              now: datetime | None = None) -> dict[str, Any]:
     """Finished trials, pace and the expected end of a study. The pace is finished trials per hour of wall time
-    since ``since`` (the run's start: it already includes the workers in parallel); without it, the median
-    trial duration divided by ``workers``."""
+    since ``since`` (the run's start: it already includes the workers in parallel); without it, the mean trial
+    duration divided by ``workers`` (12-26: the median left out the long trials, a batch in pieces up to the trial
+    time limit, and timed a search at about half its wall time)."""
 
     from optuna.trial import TrialState
 
@@ -987,8 +988,8 @@ def progress(trials: list[Any], budget: int, *, since: Any = None, workers: int 
     else:
         durations = [t.duration.total_seconds() / 60 for t in finished if t.duration]
         if durations:
-            per = float(np.median(durations)) / max(1, workers or 1)
-            out.update(per_trial_min=per, basis=f"trial {len(durations)}개 중앙값 ÷ 작업자 {max(1, workers or 1)}")
+            per = float(np.mean(durations)) / max(1, workers or 1)
+            out.update(per_trial_min=per, basis=f"trial {len(durations)}개 평균 ÷ 작업자 {max(1, workers or 1)}")
     if out["per_trial_min"] is not None:
         eta = out["per_trial_min"] * left
         out.update(eta_min=eta, eta_at=(now + timedelta(minutes=eta)).isoformat(timespec="minutes"))
@@ -1624,9 +1625,9 @@ def top_results(spec: StudySpec, paths: LabPaths) -> dict[str, Any] | None:
 
 def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
     """The running request and the queued ones in the order the worker takes them, each with its place, a readable
-    title and expected start and end. A study's time comes from the pace of studies of the same task (or another
-    task's, marked), another request's from its ``estimate_minutes``; after a request of unknown length the later
-    times are left open."""
+    title and expected start and end. A study's time comes from the pace of studies on the same base experiment,
+    else of the same task (or another task's, marked), another request's from its ``estimate_minutes``; after a
+    request of unknown length the later times are left open."""
 
     from .launch import estimate_factor, remaining_minutes, run_order
 
@@ -1635,10 +1636,13 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
     by_request = {r["request"]: r for r in rows if r.get("request")}
     by_name = {r["name"]: r for r in rows if "name" in r}
     paces: dict[str, list[float]] = {}
+    by_base: dict[str, list[float]] = {}  # 12-26: a 1 s search trains slower than a 0.5 s cycle-only one of the same task
     for row in rows:
         per = (row.get("progress") or {}).get("per_trial_min")
         if per:
             paces.setdefault(row.get("task", ""), []).append(per)
+            if row.get("base"):
+                by_base.setdefault(str(row["base"]), []).append(per)
     every = [v for vs in paces.values() for v in vs]
     clock, known = now, True
     plan = []
@@ -1656,9 +1660,10 @@ def queue_plan(rows: list[dict[str, Any]], requests: list[dict[str, Any]], now: 
         else:
             item["start_at"] = clock.isoformat(timespec="minutes") if known else None
             if row is not None and every:
-                same = paces.get(row.get("task", ""))
-                minutes = float(np.median(same or every)) * max(0, row["budget"] - row["finished"])
-                item["basis"] = "같은 과제 탐색의 속도로 계산" if same else "다른 과제 탐색의 속도를 빌린 추정"
+                base, same = by_base.get(str(row.get("base") or "")), paces.get(row.get("task", ""))
+                minutes = float(np.median(base or same or every)) * max(0, row["budget"] - row["finished"])
+                item["basis"] = ("같은 기준 실험 탐색의 속도로 계산" if base else
+                                 "같은 과제 탐색의 속도로 계산" if same else "다른 과제 탐색의 속도를 빌린 추정")
             elif q.get("estimate_minutes") is not None and q.get("estimate_wall"):
                 minutes = float(q["estimate_minutes"])  # measured on the same setting: overheads included
                 item["basis"] = "같은 설정이 실제로 걸린 시간으로 추정"
