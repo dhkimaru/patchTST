@@ -137,6 +137,7 @@ def test_long_range_card_draws_each_method_against_the_recipe_schedule_range(tmp
     assert "편차 유지 · 1분 뒤: 90% 범위 폭" in card and "레시피 일정 평균의 범위" in card and "가장 낮은 run" in card
     assert "사이클 안" in card  # the table's inside / outside widths
     assert ops.z_long_range({"ledger": None}) == ""
+    assert (ops._g3(1470.4), ops._g3(39.62), ops._g3(0.5134)) == ("1,470", "39.6", "0.513")  # no "1.47e+03"
 
     # ranges not kept yet are filled a few seconds per screen refresh: past the deadline they wait for the next one
     import time

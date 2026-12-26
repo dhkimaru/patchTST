@@ -587,6 +587,13 @@ def z_fcx(state: dict[str, Any]) -> str:
     return card(f'{title} <span class="o-cnt">대상 {len(rows)}개</span>', body, sub=sub)
 
 
+def _g3(value: float) -> str:
+    """Three significant digits, without exponent notation from 1000 up (a 90% range of VG11 can pass 1000 Torr)."""
+
+    text = f"{value:.3g}"
+    return f"{value:,.0f}" if "e" in text and abs(value) >= 1 else text
+
+
 def _long_cell(panel: dict[str, Any], h: int) -> str:
     """The table cell of one target and distance: the most accurate method one could run then, its error against
     레시피 일정 평균 (= 100), how often the step changed in between and the p90 error."""
@@ -602,9 +609,9 @@ def _long_cell(panel: dict[str, Any], h: int) -> str:
     if detail.get("changed_share") is not None:
         extra.append(f"step 바뀜 {float(detail['changed_share']) * 100:.0f}%")
     if detail.get("p90") is not None:
-        extra.append(f"p90 {float(detail['p90']):.3g}")
+        extra.append(f"p90 {_g3(float(detail['p90']))}")
     head = f"<b>{_e(words.get(label, label))}</b> {index:.0f}" if index is not None else f"<b>{_e(words.get(label, label))}</b>"
-    return (f'<td>{head} <span class="o-sub">MAE {m["mae"][h]:.3g}</span>'
+    return (f'<td>{head} <span class="o-sub">MAE {_g3(m["mae"][h])}</span>'
             + (f'<br><span class="o-sub">{_e(" · ".join(extra))}</span>' if extra else "") + "</td>")
 
 
@@ -712,8 +719,8 @@ def _range_cell(panel: dict[str, Any], h: int, words: dict[str, str]) -> str:
         return "<td>-</td>"
     index = (m.get("index") or {}).get(h)
     out = f"<b>{_e(words.get(label, label))}</b>" + (f" {index:.0f}" if index is not None else "")
-    out += f' <span class="o-sub">폭 {m["mae"][h]:.3g} · 포함 {m["coverage"][h] * 100:.0f}%</span>'
-    parts = [f"{name} {m[g][h]:.3g}" for g, name in (("cycle", "사이클 안"), ("other", "밖")) if m[g].get(h) is not None]
+    out += f' <span class="o-sub">폭 {_g3(m["mae"][h])} · 포함 {m["coverage"][h] * 100:.0f}%</span>'
+    parts = [f"{name} {_g3(m[g][h])}" for g, name in (("cycle", "사이클 안"), ("other", "밖")) if m[g].get(h) is not None]
     if parts:
         out += f'<br><span class="o-sub">{_e(" · ".join(parts))}</span>'
     return f"<td>{out}</td>"
