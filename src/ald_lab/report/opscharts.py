@@ -282,11 +282,11 @@ def best_curve(curve: list[list[float]], record: float | None, confirmed: float 
 
 # ----------------------------------------------------------------------------- bars and lines
 
-def change_bars(items: list[dict[str, Any]], *, width: int = 344, label_w: int = 96) -> str:
-    """Horizontal bars of a change in % against the current setting at 0. A gain (negative) goes left in blue:
-    solid when measured on the five folds (``basis`` ``cv``) or estimated (``est``), light on the validation runs
-    only; no gain is gray. A dashed outline reaches ``potential`` (the open decisions taken as the evidence says);
-    a row without a value says so. Hovering a row shows its ``tip``."""
+def change_bars(items: list[dict[str, Any]], *, width: int = 344, label_w: int = 96, zero: str = "지금 설정") -> str:
+    """Horizontal bars of a change in % against the current setting at 0 (``zero`` names it). A gain (negative) goes
+    left in blue: solid when measured on the five folds (``basis`` ``cv``) or estimated (``est``), light on the
+    validation runs only; no gain is gray. A dashed outline reaches ``potential`` (the open decisions taken as the
+    evidence says); a row without a value says so. Hovering a row shows its ``tip``."""
 
     if not items:
         return ""
@@ -311,7 +311,7 @@ def change_bars(items: list[dict[str, Any]], *, width: int = 344, label_w: int =
         out.append(txt(x(v), base + 15, f"{v:.0f}%", "o-m", "middle"))
         v -= step
     out.append(txt(x(0), base + 15, "0", "o-m", "middle"))
-    out.append(txt(width - 2, base + 30, "0 = 지금 설정 · 왼쪽일수록 오차가 줄어듦", "o-m", "end"))
+    out.append(txt(width - 2, base + 30, f"0 = {zero} · 왼쪽일수록 오차가 줄어듦", "o-m", "end"))
     for i, item in enumerate(items):
         y = top + i * pitch
         row = [txt(label_w - 9, y + bar - 2, fit_text(str(item["label"]), 11, label_w - 12), "o-t", "end")]

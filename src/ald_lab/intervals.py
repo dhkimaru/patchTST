@@ -7,7 +7,7 @@ job's stored validation predictions (``predictions_val.parquet``), with no retra
   their errors differ several-fold; a group with fewer than :data:`MIN_GROUP` calibration windows uses the pooled one.
 - **Scoring**: coverage and width come from leave-one-run-out: the range fitted on the other validation runs is
   applied to the run left out, so every number is measured on a run the range did not see (windows of one run are not
-  exchangeable, runs are). ``worst_run`` is the lowest coverage of a single run.
+  exchangeable, runs are). ``worst_run`` is the lowest coverage of a single run (``worst_run_id`` names it).
 - **Bounds** for packages and new traces are fitted on every validation run.
 
 :func:`job_intervals` keeps the result next to the predictions (``intervals_validation.json``) and recomputes it
@@ -29,6 +29,7 @@ LEVEL = 0.9
 MIN_GROUP = 200
 FILE = "intervals_validation.json"
 GROUPS = ("cycle", "other")
+VERSION = 2  # 2: the worst run's name (kept files of an older version are computed again)
 
 
 def conformal_bounds(residuals: np.ndarray, level: float = LEVEL) -> tuple[float, float]:
@@ -77,7 +78,8 @@ def interval_summary(frame: pd.DataFrame, level: float = LEVEL) -> dict[str, Any
         return None
     cycle = frame["in_cycle"].to_numpy(dtype=bool) if "in_cycle" in frame else None
     out: dict[str, Any] = {"level": level, "groups": "in_cycle" if cycle is not None else None, "runs": len(names),
-                           "method": "equal-tailed split conformal, leave-one-run-out", "by_horizon": {}}
+                           "method": "equal-tailed split conformal, leave-one-run-out", "version": VERSION,
+                           "by_horizon": {}}
     for col in [c for c in frame.columns if str(c).startswith("true_")]:
         h = str(col)[len("true_"):]
         if f"pred_{h}" not in frame:
@@ -107,12 +109,14 @@ def interval_summary(frame: pd.DataFrame, level: float = LEVEL) -> dict[str, Any
             inside_plain += float(((rt >= plo) & (rt <= phi)).sum())
             width_plain += (phi - plo) * len(rt)
             total += len(rt)
-            per_run.append(float(hit.mean()))
+            per_run.append((float(hit.mean()), name, len(rt)))
         if not total:
             continue
         final = _fit(r[ok], cycle[ok] if cycle is not None else None, level)
+        worst = min(per_run)
         out["by_horizon"][h] = {
-            "coverage": inside / total, "worst_run": min(per_run), "width": _finite(width / total),
+            "coverage": inside / total, "worst_run": worst[0], "worst_run_id": worst[1], "worst_run_windows": worst[2],
+            "width": _finite(width / total),
             "width_cycle": _finite(width_group["cycle"][0] / width_group["cycle"][1]) if width_group["cycle"][1] else None,
             "width_other": _finite(width_group["other"][0] / width_group["other"][1]) if width_group["other"][1] else None,
             "share_cycle": float(cycle[ok].mean()) if cycle is not None else None,
@@ -137,7 +141,7 @@ def job_intervals(job_dir: Path, level: float = LEVEL, compute: bool = True) -> 
     cache = job_dir / FILE
     try:
         doc = json.loads(cache.read_text(encoding="utf-8"))
-        if doc.get("source_mtime_ns") == stamp and doc.get("level") == level:
+        if doc.get("source_mtime_ns") == stamp and doc.get("level") == level and doc.get("version") == VERSION:
             return doc if doc.get("by_horizon") else None
     except (OSError, ValueError):
         pass
@@ -149,7 +153,8 @@ def job_intervals(job_dir: Path, level: float = LEVEL, compute: bool = True) -> 
         return None
     doc = interval_summary(frame, level)
     if doc is None:  # kept too, so a one-run job is not read again on every screen refresh
-        doc = {"level": level, "runs": int(frame["run_id"].nunique()) if "run_id" in frame else 0, "by_horizon": {}}
+        doc = {"level": level, "runs": int(frame["run_id"].nunique()) if "run_id" in frame else 0, "version": VERSION,
+               "by_horizon": {}}
     doc["source_mtime_ns"] = stamp
     tmp = cache.with_name(f".{FILE}.{os.getpid()}.tmp")
     try:  # two lab servers may fill the same job: each writes its own file and swaps it in

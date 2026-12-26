@@ -74,6 +74,8 @@ def test_a_run_unlike_the_others_shows_up_as_low_coverage():
 
     entry = interval_summary(_frame([1.0, 1.0, 1.0, 1.0, 8.0]))["by_horizon"]["60s"]
     assert entry["worst_run"] < 0.5 and entry["coverage"] < 0.85
+    assert entry["worst_run_id"] == "run04" and entry["worst_run_windows"] == 3000  # which run, on how many windows
+    assert board.short_run("standard_trace_055") == "055" and board.short_run("run04") == "04"
 
 
 def test_job_intervals_caches_next_to_the_predictions(tmp_path, monkeypatch):
@@ -90,6 +92,11 @@ def test_job_intervals_caches_next_to_the_predictions(tmp_path, monkeypatch):
     monkeypatch.setattr(intervals, "interval_summary", lambda *a, **k: pytest.fail("recomputed"))
     assert job_intervals(job) == doc  # read back, not recomputed
     monkeypatch.undo()
+    import json
+
+    old = {k: v for k, v in doc.items() if k != "version"}  # a file kept by the first version (no run names)
+    (job / FILE).write_text(json.dumps(old), encoding="utf-8")
+    assert job_intervals(job)["version"] == intervals.VERSION
     _frame([3.0] * 4, seed=1).to_parquet(job / "predictions_val.parquet", index=False)
     wider = job_intervals(job)  # the predictions changed: computed again
     assert wider["by_horizon"]["60s"]["width"] > 2 * doc["by_horizon"]["60s"]["width"]
@@ -136,6 +143,7 @@ def test_long_range_card_draws_each_method_against_the_recipe_schedule_range(tmp
     assert "L0 기준선별" in card and "포함률 85% 미만 2곳" in card and card.count('class="o-sm"') == 1
     assert "편차 유지 · 1분 뒤: 90% 범위 폭" in card and "레시피 일정 평균의 범위" in card and "가장 낮은 run" in card
     assert "사이클 안" in card  # the table's inside / outside widths
+    assert "가장 낮은 run" in card and "(04)" in card  # the run the persistence range missed most, by name
     assert ops.z_long_range({"ledger": None}) == ""
     assert (ops._g3(1470.4), ops._g3(39.62), ops._g3(0.5134)) == ("1,470", "39.6", "0.513")  # no "1.47e+03"
 
@@ -160,3 +168,13 @@ def test_long_range_card_draws_each_method_against_the_recipe_schedule_range(tmp
               {"schedule": [2.0] * 5, "patchtst_l1": [1.2] * 5, "patchtst_l1_dev": [0.8] * 5}, seed=20)
     card = ops.z_long_range({"ledger": pd.DataFrame(l0 + l1)})
     assert "L1 PatchTST 기법별" in card and "포함률 맞음" in card and "+ 편차 학습 · 30분 뒤: 90% 범위 폭" in card
+
+
+def test_a_report_chart_names_what_its_zero_is():
+    """Report bars compare with the current setting unless the report says otherwise (L0: 레시피 일정 평균)."""
+
+    from ald_lab.report import ops
+
+    items = [["VG11", -82.4], ["R.PWR", -53.4]]
+    assert "0 = 레시피 일정 평균" in ops.report_chart({"kind": "bars", "zero": "레시피 일정 평균", "items": items})
+    assert "0 = 지금 설정" in ops.report_chart({"kind": "bars", "items": items})

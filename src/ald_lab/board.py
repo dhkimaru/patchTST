@@ -1015,6 +1015,16 @@ def long_l1_rows(ledger: pd.DataFrame | None) -> dict[str, Any] | None:
 
 
 RANGE_LOW_COVERAGE = 0.85  # a 90% range that held fewer windows than this on the runs left out is flagged
+RANGE_LOW_RUN = 0.8  # the range table names the run left out whose coverage fell below this
+
+
+def short_run(run_id: Any) -> str:
+    """``standard_trace_055`` as ``055`` (the trace number), other names as they are."""
+
+    if not run_id:
+        return ""
+    m = re.search(r"(\d+)$", str(run_id))
+    return m.group(1) if m else str(run_id)
 
 
 def long_range_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT,
@@ -1054,8 +1064,8 @@ def long_range_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIME
             docs = [d for d in docs if d]
             if not docs:
                 continue
-            entry: dict[str, Any] = {"mae": {}, "coverage": {}, "worst": {}, "cycle": {}, "other": {}, "note": {},
-                                     "seeds": len(docs)}
+            entry: dict[str, Any] = {"mae": {}, "coverage": {}, "worst": {}, "worst_run": {}, "cycle": {}, "other": {},
+                                     "note": {}, "seeds": len(docs)}
             for h in horizons:
                 found = [d["by_horizon"].get(f"{h}s") for d in docs]
                 found = [f for f in found if f and f.get("width") is not None]
@@ -1063,11 +1073,14 @@ def long_range_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIME
                     continue
                 entry["mae"][h] = float(np.mean([f["width"] for f in found]))  # the chart reads "mae": here the width
                 entry["coverage"][h] = float(np.mean([f["coverage"] for f in found]))
-                entry["worst"][h] = float(min(f["worst_run"] for f in found))
+                low_seed = min(found, key=lambda f: f["worst_run"])
+                entry["worst"][h] = float(low_seed["worst_run"])
+                entry["worst_run"][h] = short_run(low_seed.get("worst_run_id"))
                 for g in ("cycle", "other"):
                     values = [f[f"width_{g}"] for f in found if f.get(f"width_{g}") is not None]
                     entry[g][h] = float(np.mean(values)) if values else None
-                entry["note"][h] = (f"포함 {entry['coverage'][h] * 100:.1f}% · 가장 낮은 run {entry['worst'][h] * 100:.0f}%"
+                run = f" ({entry['worst_run'][h]})" if entry["worst_run"][h] else ""
+                entry["note"][h] = (f"포함 {entry['coverage'][h] * 100:.1f}% · 가장 낮은 run {entry['worst'][h] * 100:.0f}%{run}"
                                     + (" · 85% 미만" if entry["coverage"][h] < RANGE_LOW_COVERAGE else ""))
             if entry["mae"]:
                 methods[str(label)] = entry

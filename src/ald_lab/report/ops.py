@@ -711,7 +711,8 @@ def z_long_l1(state: dict[str, Any]) -> str:
 
 def _range_cell(panel: dict[str, Any], h: int, words: dict[str, str]) -> str:
     """The range table cell of one target and distance: the narrowest method whose 90% range held, its width (against
-    레시피 일정 평균's range = 100), coverage on the runs left out, and the width inside and outside ALD cycles."""
+    레시피 일정 평균's range = 100), coverage on the runs left out, the width inside and outside ALD cycles, and the
+    run left out whose coverage fell below :data:`ald_lab.board.RANGE_LOW_RUN`."""
 
     label = (panel.get("best") or {}).get(h)
     m = panel["methods"].get(label) if label else None
@@ -721,6 +722,9 @@ def _range_cell(panel: dict[str, Any], h: int, words: dict[str, str]) -> str:
     out = f"<b>{_e(words.get(label, label))}</b>" + (f" {index:.0f}" if index is not None else "")
     out += f' <span class="o-sub">폭 {_g3(m["mae"][h])} · 포함 {m["coverage"][h] * 100:.0f}%</span>'
     parts = [f"{name} {_g3(m[g][h])}" for g, name in (("cycle", "사이클 안"), ("other", "밖")) if m[g].get(h) is not None]
+    if (m.get("worst") or {}).get(h) is not None and m["worst"][h] < board.RANGE_LOW_RUN:
+        run = (m.get("worst_run") or {}).get(h)
+        parts.append(f"run {run} 포함 {m['worst'][h] * 100:.0f}%" if run else f"가장 낮은 run {m['worst'][h] * 100:.0f}%")
     if parts:
         out += f'<br><span class="o-sub">{_e(" · ".join(parts))}</span>'
     return f"<td>{out}</td>"
@@ -838,7 +842,9 @@ def report_chart(chart: Any) -> str:
     if chart.get("kind") == "bars":
         items = [{"label": str(i[0]), "change": float(i[1])} for i in chart.get("items") or []
                  if isinstance(i, (list, tuple)) and len(i) == 2]
-        return f'<div class="o-fig o-wide">{oc.change_bars(items, width=700, label_w=140)}</div>' if items else ""
+        zero = str(chart.get("zero") or "지금 설정")  # what the 0 line is (a report may compare with a baseline)
+        return (f'<div class="o-fig o-wide">{oc.change_bars(items, width=700, label_w=140, zero=zero)}</div>'
+                if items else "")
     return ""
 
 
