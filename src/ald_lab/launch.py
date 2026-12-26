@@ -54,6 +54,7 @@ class Param:
     default: Any
     choices: tuple[Any, ...] = ()
     help: str = ""
+    tasks: tuple[str, ...] = ()  # the tasks that offer it (empty = every task)
 
 
 def _deep(name: str, key: str) -> Any:
@@ -85,6 +86,14 @@ PARAM_SPACE: dict[str, list[Param]] = {
         Param("dropout", "dropout", "float", _deep("patchtst", "dropout")),
         Param("revin", "RevIN 정규화", "bool", True),
         Param("revin_center", "RevIN 기준", "choice", "mean", ("mean", "last")),
+        # 장기 예측 L1 (미래값 예측만). Choice values carry no commas: the form splits typed values at commas.
+        Param("residual", "학습 대상", "choice", "auto", ("auto", "schedule"), tasks=("forecast",),
+              help="auto = 값 그대로 · schedule = 레시피 일정 평균을 바탕에 깔고 그 차이(편차)만 학습 (장기 예측 L1)"),
+        Param("multires_seconds", "다중 해상도(초)", "choice", "none", ("none", "10", "60", "10·60"),
+              tasks=("forecast",), help="none = 지금 window만 · 10·60 = 10초 · 60초 묶음을 window 길이만큼 더 봄 "
+                                        "(192개면 32분 · 3.2시간, 장기 예측 L1)"),
+        Param("run_summary", "run 요약 입력", "bool", False, tasks=("forecast",),
+              help="run 경과 시간 · 사이클 진행 시간 · 지금 step 경과 · 계획상 남은 시간 (장기 예측 L1)"),
         _LR,
     ],
     "itransformer": [
@@ -138,7 +147,8 @@ class LaunchError(ValueError):
 
 
 def param_space(task: str, model: str) -> list[Param]:
-    return (VM_PARAM_SPACE if task == "thickness" else PARAM_SPACE).get(model, [])
+    space = (VM_PARAM_SPACE if task == "thickness" else PARAM_SPACE).get(model, [])
+    return [p for p in space if not p.tasks or task in p.tasks]
 
 
 def _cast(param: Param, text: Any) -> Any:

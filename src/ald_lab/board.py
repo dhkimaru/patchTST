@@ -961,6 +961,49 @@ def long_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT) ->
             "jobs": len(rows)}
 
 
+LONG_L1_EXPERIMENT = "l1_long_patchtst"
+LONG_L1_METHODS = (  # (job label, words, chart class, knows the future step timing): the L1 card's lines
+    ("patchtst_l1", "PatchTST 그대로", "o-lm-keep", False),
+    ("patchtst_l1_dev", "+ 편차 학습", "o-lm-off", False),
+    ("patchtst_l1_multi", "+ 다중 해상도", "o-lm-ana", False),
+    ("patchtst_l1_both", "+ 편차 학습 + 다중 해상도", "o-lm-gbm", False),
+    ("l0_best", "L0 최선 기준선", "o-lm-tpl", False),
+)
+LONG_L1_WORDS = {label: words for label, words, _, _ in LONG_L1_METHODS} | {
+    "patchtst_l1_norevin": "PatchTST · RevIN 끔", "persistence": "현재값 유지", LONG_REFERENCE: "레시피 일정 평균"}
+
+
+def long_l1_rows(ledger: pd.DataFrame | None) -> dict[str, Any] | None:
+    """장기 예측 L1 (:func:`long_rows` of the L1 experiment) with, per target, the L0 baseline that was best at each
+    distance as one more line (``l0_best``, indexed to L1's own 레시피 일정 평균: the same scoring moments) and the most
+    accurate PatchTST variant per distance (``best_patchtst``). None before L1 has any result."""
+
+    data = long_rows(ledger, LONG_L1_EXPERIMENT)
+    if data is None:
+        return None
+    l0 = {p["target"]: p for p in (long_rows(ledger) or {}).get("targets", [])}
+    for panel in data["targets"]:
+        ref = (panel["methods"].get(LONG_REFERENCE) or {}).get("mae") or {}
+        base = l0.get(panel["target"])
+        if base:
+            mae, names = {}, {}
+            for h in data["horizons"]:
+                label = (base.get("best") or {}).get(h)
+                m = base["methods"].get(label) if label else None
+                if m and h in m["mae"]:
+                    mae[h], names[h] = m["mae"][h], label
+            if mae:
+                panel["methods"]["l0_best"] = {"mae": mae, "names": names, "detail": {}, "seeds": 1,
+                                               "index": {h: v / ref[h] * 100 for h, v in mae.items() if ref.get(h)}}
+        best = {}
+        for h in data["horizons"]:
+            deep = [(m["mae"][h], label) for label, m in panel["methods"].items()
+                    if label.startswith("patchtst") and h in m["mae"]]
+            best[h] = min(deep)[1] if deep else None
+        panel["best_patchtst"] = best
+    return data
+
+
 def _read_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))

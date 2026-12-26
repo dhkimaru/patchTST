@@ -925,3 +925,137 @@ def test_long_horizon_baselines_keep_the_deviation_and_complete_the_trajectory(l
     with pytest.raises(ConfigError, match="virtual sensors"):
         load_experiment(_config(tmp_path, split_path, name="vs_offset", task="virtual_sensor", targets=["TempAct_C"],
                                 window={"context_seconds": 1}, models=["template", "offset"]))
+
+
+def test_long_horizon_patchtst_learns_the_recipe_deviation_with_long_windows(lab, tmp_path):
+    """장기 예측 L1: PatchTST learns the deviation from the recipe schedule (기법 3) and sees coarse windows of the long
+    past plus a run summary (기법 4). Coarse windows never leave the segment, the run summary and the coarse windows
+    only change the output through what the window may read, the final test (and a package) rebuild the same inputs,
+    and nothing after a window's last row changes its forecast."""
+    import dataclasses
+
+    from ald_lab.models.classic import StepSchedule, run_summary_columns
+    from ald_lab.models.deep import resolve_params, summary_width
+    from ald_lab.models.defaults import RUN_SUMMARY
+    from ald_lab.training.runner import (
+        job_settings,
+        load_predictor,
+        predict_job,
+        window_set_for_job,
+    )
+    from ald_lab.training.windows import (
+        Scaler,
+        segment_starts,
+        trailing_means,
+        with_long_inputs,
+    )
+
+    paths, split_path = lab
+    split = load_split(split_path)
+    bundle = build_bundle(paths, split, "train", sample_seconds=1.0, columns=["VG11", "TempAct_C"])
+    # trailing means: the last `step` rows of the row's own segment
+    start = segment_starts(bundle)
+    x = torch.as_tensor(np.asarray(bundle.values, dtype=np.float32))
+    means = trailing_means(x, torch.as_tensor(start), 5, chunk=1).numpy()
+    for row in (0, 3, int(start.max()) + 2, bundle.n_rows - 1):
+        lo = max(row - 4, int(start[row]))
+        assert np.allclose(means[row], np.asarray(bundle.values[lo : row + 1]).mean(axis=0), atol=1e-4)
+    # coarse windows: L block ends (step apart) ending at the window's last row, clamped at the segment start
+    ends = window_ends(bundle, 8, (2,))
+    ws = WindowSet(np.asarray(bundle.values), np.asarray(bundle.values[:, :1]), ends, context=8, horizons=(2,))
+    long = with_long_inputs(ws, bundle, coarse_steps=[3])
+    assert long.n_channels == 4 and ws.n_channels == 2 and not ws.coarse  # the cached set keeps its own inputs
+    i = int(np.flatnonzero(ends - start[ends] == 7)[0])  # the first window of a segment
+    gx, _ = long.gather(torch.as_tensor([i]))
+    e, s0 = int(ends[i]), int(start[ends[i]])
+    rows = np.maximum(e - 3 * np.arange(7, -1, -1), s0)
+    assert np.allclose(gx[0, :, 2:].numpy(), long.coarse[0][0].numpy()[rows])
+    assert rows.min() == s0
+    # run summary: each run starts at 0 hours and only counts its own rows
+    plan = StepSchedule(cap=1200).fit(bundle)
+    summary = run_summary_columns(bundle, plan)
+    run = np.asarray(bundle.run_index)
+    first = np.r_[True, run[1:] != run[:-1]]
+    assert summary.shape == (bundle.n_rows, len(RUN_SUMMARY)) and np.isfinite(summary).all()
+    assert np.allclose(summary[first, 0], 0.0) and (np.diff(summary[:, 1])[~first[1:]] >= 0).all()
+    assert summary_width({"run_summary": True}) == len(RUN_SUMMARY) and summary_width({}) == 0
+    assert resolve_params({"multires_seconds": "10,60"}, 0.5)["multires"] == [20, 120]
+    assert resolve_params({"multires_seconds": "none"}, 1.0)["multires"] == []
+
+    # the summary is read at the last row only; the coarse windows reach the output
+    params = resolve_params({"patch_seconds": 4, "stride_seconds": 2, "d_model": 8, "n_heads": 2, "n_layers": 1,
+                             "d_ff": 16, "channel_mode": "mixing", "multires_seconds": [4], "run_summary": True}, 1.0)
+    model = build_deep_model("patchtst", params, n_channels=3 + 4 + 3, context=16, n_horizons=2, n_targets=1,
+                             target_channels=[0]).eval()
+    x = torch.randn(2, 16, 10)
+    other = x.clone()
+    other[:, :-1, 3:7] += 5.0
+    assert torch.allclose(model(x), model(other), atol=1e-5)
+    far = x.clone()
+    far[:, :, 7:] += torch.randn(2, 16, 3)
+    assert not torch.allclose(model(x), model(far))
+
+    base = {"patch_seconds": 4, "stride_seconds": 2, "d_model": 16, "n_heads": 2, "n_layers": 1, "d_ff": 32,
+            "channel_mode": "mixing"}
+    models = ["schedule",
+              {"name": "patchtst", "label": "plain", "params": base},
+              {"name": "patchtst", "label": "dev", "params": {**base, "residual": "schedule"}},
+              {"name": "patchtst", "label": "both", "params": {**base, "residual": "schedule",
+                                                                "multires_seconds": [4, 8], "run_summary": True}},
+              {"name": "patchtst", "label": "ind", "params": {**base, "channel_mode": "independent",
+                                                               "multires_seconds": "4,8"}}]
+    config = _config(tmp_path, split_path, name="l1", study="long_l1",
+                     window={"context_seconds": 16, "horizons_seconds": [2, 8]}, models=models)
+    exp_dir = run_experiment(config, paths, devices=["cpu"])
+    results = pd.read_csv(exp_dir / "results.csv")
+    assert (results["status"] == "ok").all(), results.get("error")
+    n_inputs = int(results["n_inputs"].iloc[0])
+    job = exp_dir / results.loc[results["label"] == "both", "job_dir"].iloc[0]
+    saved = torch.load(job / "model.pt", weights_only=False)["model_config"]
+    # the deviation column is the model's target channel; signals (+1) × 3 windows + the run summary
+    assert saved["target_channels"] == [n_inputs] and saved["residual"] == "schedule"
+    assert saved["n_channels"] == (n_inputs + 1) * 3 + len(RUN_SUMMARY) and saved["residual_scale"] > 0
+    assert (job / "schedule.json").is_file() and (job / "template.parquet").is_file()
+    ind = torch.load(exp_dir / results.loc[results["label"] == "ind", "job_dir"].iloc[0] / "model.pt",
+                     weights_only=False)["model_config"]
+    assert ind["n_channels"] == n_inputs * 3 and ind["residual"] == "none"
+
+    # the final test's path (and a package's) rebuilds the inputs: it reproduces the validation predictions
+    from ald_lab.data.columns import load_column_dictionary
+    from ald_lab.training.prepare import usable_columns
+
+    val = build_bundle(paths, split, "validation", sample_seconds=1.0,
+                       columns=usable_columns(load_column_dictionary()[0]))
+    doc, model = load_predictor(job, "cpu")
+    cfg = load_experiment(exp_dir / "experiment.yaml")
+    scaler = Scaler.from_dict(doc["scaler"])
+    t = scaler.columns.index("VG11")
+    again = scaler.inverse(predict_job(job, doc, model, window_set_for_job(doc, val, "cpu"), val, cfg), [t])
+    saved_val = pd.read_parquet(job / "predictions_val.parquet")
+    assert np.allclose(again[:, 1, 0], saved_val["pred_8s"].to_numpy(), atol=1e-4)
+    test = run_final_test(exp_dir, paths, device="cpu", scope="all")
+    assert "patchtst" in set(test["model"])
+
+    # no future reading: scrambling every row after a window's last row (signals, steps, cycle flags) changes nothing
+    ws = window_set_for_job(doc, val, "cpu")
+    k = len(ws) // 2
+    e = int(ws.ends_np[k])
+    rng = np.random.default_rng(0)
+    values = np.array(val.values, copy=True)
+    values[e + 1 :] = rng.normal(size=values[e + 1 :].shape) * 50
+    step_key, step_pos = np.array(val.step_key, copy=True), np.array(val.step_pos, copy=True)
+    step_key[e + 1 :], step_pos[e + 1 :] = 4242, 7
+    in_cycle = np.array(val.in_cycle, copy=True)
+    in_cycle[e + 1 :] = ~in_cycle[e + 1 :]
+    scrambled = dataclasses.replace(val, values=values, step_key=step_key, step_pos=step_pos, in_cycle=in_cycle)
+    after = scaler.inverse(predict_job(job, doc, model, window_set_for_job(doc, scrambled, "cpu"), scrambled, cfg), [t])
+    assert np.allclose(after[k], again[k], atol=1e-4)
+
+    # forecasts only, and not together with the 3단계 N2 plan inputs
+    with pytest.raises(ValueError, match="forecasts only"):
+        job_settings(load_experiment(_config(tmp_path, split_path, name="vs_l1", task="virtual_sensor")),
+                     {"multires_seconds": [10]}, "patchtst", 4)
+    with pytest.raises(ValueError, match="does not combine"):
+        job_settings(cfg, {"plan": True, "residual": "schedule"}, "patchtst", 4)
+    with pytest.raises(ValueError, match="residual"):
+        job_settings(cfg, {"residual": "recipe"}, "patchtst", 4)

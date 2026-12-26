@@ -32,7 +32,8 @@ import torch
 from ..data.columns import load_column_dictionary
 from ..data.splits import RunSplit, load_split
 from ..journal import Journal
-from ..models.classic import CLASSIC_REGISTRY, PLAN_MODELS, TEMPLATE_MODELS, RecipeTemplate, StepSchedule, plan_columns
+from ..models.classic import (CLASSIC_REGISTRY, PLAN_MODELS, TEMPLATE_MODELS, RecipeTemplate, StepSchedule,
+                              plan_columns, run_summary_columns, schedule_forecast)
 from ..models.deep import build_deep_model, count_parameters, resolve_params
 from ..paths import LabPaths
 from .config import (
@@ -49,7 +50,7 @@ from .evaluate import describe, improvement, regression_metrics
 from .prepare import POSITION_CAP_ROWS, Bundle, build_bundle, load_bundle, usable_columns
 from .trainer import TrainSettings, predict, train_model
 from .windows import (Scaler, WindowSet, constant_columns, fit_scaler, offset_targets, residual_scale, window_ends,
-                      with_plan, with_recency_weights)
+                      with_long_inputs, with_plan, with_recency_weights)
 from .windows import near_copies as find_near_copies
 
 PREDICTION_SAMPLE_ROWS = 25_000
@@ -89,9 +90,11 @@ def job_settings(cfg: ExperimentConfig, job_params: dict[str, Any], model: str,
     """Effective train settings, model params and target mode of one deep job (training and final test).
 
     ``train.<field>`` entries in params/grid override the experiment's train settings. ``residual``
-    (``auto`` | ``template`` | ``none``) makes the model learn the correction to the recipe template;
-    ``auto`` does so for virtual sensors, like the classical models. Channel-independent PatchTST
-    runs batch × channels sequences, so its batch is capped to fit GPU memory.
+    (``auto`` | ``template`` | ``none`` | ``schedule``) makes the model learn the correction to the recipe template;
+    ``auto`` does so for virtual sensors, like the classical models. ``schedule`` (장기 예측 L1, forecasts) learns the
+    deviation from the recipe schedule forecast made at the window's end (:func:`long_window_set`), and with
+    ``multires_seconds`` and ``run_summary`` forms the L1 inputs (:func:`long_options`). Channel-independent PatchTST
+    runs batch × channels sequences (× windows with coarse series), so its batch is capped to fit GPU memory.
     """
 
     settings = TrainSettings.from_dict({**cfg.train.to_dict(), **{
@@ -99,21 +102,29 @@ def job_settings(cfg: ExperimentConfig, job_params: dict[str, Any], model: str,
     residual = str(job_params.get("residual", "auto"))
     if residual == "auto":
         residual = "template" if cfg.task == "virtual_sensor" else "none"
-    if residual not in ("template", "none"):
-        raise ValueError(f"deep models support residual: auto | template | none, not {residual!r}")
+    if residual not in ("template", "none", "schedule"):
+        raise ValueError(f"deep models support residual: auto | template | none | schedule, not {residual!r}")
     if job_params.get("plan") and cfg.task != "forecast":
         raise ValueError("plan (미래 step 계획값) is for forecasts only")
     params = resolve_params({k: v for k, v in job_params.items()
                              if not k.startswith("train.") and k != "residual"}, cfg.sample_seconds)
+    long = long_options(params, residual)
+    if long is not None and cfg.task != "forecast":
+        raise ValueError("장기 예측 L1 inputs (residual schedule, multires_seconds, run_summary) are for forecasts only")
+    if long is not None and params.get("plan"):
+        raise ValueError("plan (미래 step 계획값) does not combine with the 장기 예측 L1 inputs")
+    width = n_inputs + (1 if residual == "schedule" else 0)  # the deviation column
+    windows = 1 + len(params.get("multires") or ())
     cap = None
     if model == "patchtst" and params.get("channel_mode", "independent") == "independent":
-        cap = max(32, settings.ci_sequence_budget // n_inputs)
+        cap = max(32, settings.ci_sequence_budget // (width * windows))
     elif model == "itransformer":
-        cap = max(32, settings.attention_budget // (int(params.get("n_heads", 8)) * n_inputs**2))
+        cap = max(32, settings.attention_budget // (int(params.get("n_heads", 8)) * width**2 * windows))
     note = None
     if cap is not None and cap < max(settings.batch_size, settings.eval_batch_size):
         note = (f"{model}: batch {settings.batch_size} → {min(cap, settings.batch_size)}, "
-                f"eval batch → {min(cap * 2, settings.eval_batch_size)} ({n_inputs} channels)")
+                f"eval batch → {min(cap * 2, settings.eval_batch_size)} ({width} channels"
+                + (f" × {windows} windows)" if windows > 1 else ")"))
         settings.batch_size = min(cap, settings.batch_size)
         settings.eval_batch_size = min(cap * 2, settings.eval_batch_size)
     return settings, params, residual, note
@@ -155,6 +166,48 @@ def attach_plan(ws: WindowSet, bundle: Bundle, recipe: RecipeTemplate, plan: Ste
     ws.run_index, ws.sample_seconds = np.asarray(bundle.run_index), float(bundle.sample_seconds)
 
 
+def long_options(params: dict[str, Any], residual: str) -> dict[str, Any] | None:
+    """The 장기 예측 L1 settings of a deep job (resolved params), or None when it uses none of them:
+    ``deviation`` (``residual: schedule``), ``coarse`` (``multires`` steps) and ``summary`` (``run_summary``)."""
+
+    coarse = [int(s) for s in params.get("multires") or ()]
+    deviation, summary = residual == "schedule", bool(params.get("run_summary"))
+    if not (deviation or coarse or summary):
+        return None
+    return {"deviation": deviation, "coarse": coarse, "summary": summary}
+
+
+def long_window_set(ws: WindowSet, bundle: Bundle, opts: dict[str, Any], recipe: RecipeTemplate, plan: StepSchedule,
+                    scale: float, channel: int) -> tuple[WindowSet, np.ndarray | None]:
+    """The windows of ``ws`` with the 장기 예측 L1 inputs (:func:`ald_lab.training.windows.with_long_inputs`), and the
+    recipe schedule forecast ``(windows, H, 1)`` the targets are measured from (None without ``deviation``).
+
+    - ``deviation`` (기법 3): one more signal column, the target's deviation from the recipe mean at its own row
+      (``(x - template) / scale``, the row's own step and position), and targets measured from the ``schedule``
+      baseline's forecast made at the window's last row (:func:`ald_lab.models.classic.schedule_forecast`). The model
+      reads the deviation column as its target channel, so RevIN de-normalizes into deviation units and the recipe
+      carries the level: a prediction is ``output · scale + schedule forecast``.
+    - ``coarse`` (기법 4): trailing means over that many rows of every signal column, read at as many block ends as the
+      window has rows.
+    - ``summary`` (기법 4): :func:`ald_lab.models.classic.run_summary_columns` at the window's last row.
+
+    Template and step plan come from the train runs; every column a window reads ends at its last row.
+    """
+
+    extra = base = head = None
+    if opts["deviation"]:
+        template = recipe.values(bundle)[:, 0].astype(np.float64)
+        signal = ws.x[:, channel].cpu().numpy().astype(np.float64)
+        extra = ((signal - template) / scale)[:, None].astype(np.float32)
+        ends = ws.ends_np
+        base = schedule_forecast(recipe, plan, np.asarray(bundle.step_key)[ends], np.asarray(bundle.step_pos)[ends],
+                                 ws.horizons)
+    if opts["summary"]:
+        head = run_summary_columns(bundle, plan)
+    out = with_long_inputs(ws, bundle, extra=extra, coarse_steps=opts["coarse"], head=head, base=base, scale=scale)
+    return out, base
+
+
 @dataclass
 class TargetData:
     target: str
@@ -166,6 +219,15 @@ class TargetData:
     target_channels: list[int] | None
     template: RecipeTemplate | None = None
     plan: tuple[WindowSet, WindowSet, StepSchedule] | None = None
+    steps: StepSchedule | None = None
+
+    def step_plan(self, train_bundle: Bundle) -> StepSchedule:
+        """The train runs' step plan (typical step durations and order), fitted once per target."""
+
+        if self.steps is None:
+            cap = POSITION_CAP_ROWS // max(1, round(train_bundle.sample_seconds / 0.5))
+            self.steps = StepSchedule(cap).fit(train_bundle)
+        return self.steps
 
     def attach_template(self, train_bundle: Bundle, val_bundle: Bundle) -> RecipeTemplate:
         if self.template is None:
@@ -180,8 +242,7 @@ class TargetData:
         from the plan only), with each row's step, run and the sample interval."""
 
         self.attach_template(train_bundle, val_bundle)
-        cap = POSITION_CAP_ROWS // max(1, round(train_bundle.sample_seconds / 0.5))
-        plan = StepSchedule(cap).fit(train_bundle)
+        plan = self.step_plan(train_bundle)
         for ws, bundle in ((self.train, train_bundle), (self.val, val_bundle)):
             attach_plan(ws, bundle, self.template, plan)
         return plan
@@ -194,12 +255,28 @@ class TargetData:
 
         if self.plan is None:
             self.attach_template(train_bundle, val_bundle)
-            cap = POSITION_CAP_ROWS // max(1, round(train_bundle.sample_seconds / 0.5))
-            schedule = StepSchedule(cap).fit(train_bundle)
+            schedule = self.step_plan(train_bundle)
             assert self.template is not None
             self.plan = (with_plan(self.train, plan_columns(train_bundle, self.template, schedule, horizons)),
                          with_plan(self.val, plan_columns(val_bundle, self.template, schedule, horizons)), schedule)
         return self.plan
+
+    def long_windows(self, train_bundle: Bundle, val_bundle: Bundle,
+                     opts: dict[str, Any]) -> tuple[WindowSet, WindowSet, dict[str, Any]]:
+        """Train and validation windows with the 장기 예측 L1 inputs (:func:`long_window_set`), plus what the job needs
+        to train and score them: the deviation scale, the model's target channel, the validation schedule forecast
+        and the step plan. Built per job (a few seconds) and dropped after it, so the cache keeps no extra copies."""
+
+        if self.target_channels is None:
+            raise ValueError("the 장기 예측 L1 inputs need the target among the inputs (forecast task)")
+        recipe = self.attach_template(train_bundle, val_bundle)
+        steps = self.step_plan(train_bundle)
+        scale = residual_scale(self.train, self.train.template) if opts["deviation"] else 1.0
+        channel = self.target_channels[0]
+        train, _ = long_window_set(self.train, train_bundle, opts, recipe, steps, scale, channel)
+        val, base = long_window_set(self.val, val_bundle, opts, recipe, steps, scale, channel)
+        target_channels = [int(self.train.x.shape[1])] if opts["deviation"] else self.target_channels
+        return train, val, {"scale": scale, "target_channels": target_channels, "base": base, "steps": steps}
 
 
 class DataCache:
@@ -356,21 +433,28 @@ def run_job(
             np.random.seed(job.seed)
             train_ws, val_ws, scale = data.train, data.val, 1.0
             schedule = None
+            target_channels = data.target_channels
+            long_opts, long = long_options(params, residual), None
             if params.get("plan"):  # 3단계 N2: the recipe plan as extra input columns
                 train_ws, val_ws, schedule = data.plan_windows(cache.train_bundle, cache.val_bundle,
                                                                tuple(cfg.horizon_steps))
+            if long_opts is not None:  # 장기 예측 L1: deviation from the recipe schedule, coarse series, run summary
+                train_ws, val_ws, long = data.long_windows(cache.train_bundle, cache.val_bundle, long_opts)
+                target_channels, scale = long["target_channels"], long["scale"]
             model_config = {"name": job.model, "params": params, "n_channels": train_ws.n_channels,
                             "context": cfg.context_steps, "n_horizons": len(cfg.horizon_steps), "n_targets": 1,
-                            "target_channels": data.target_channels, "residual": residual}
+                            "target_channels": target_channels, "residual": residual}
             if residual == "template":
                 data.attach_template(cache.train_bundle, cache.val_bundle)
                 scale = residual_scale(data.train, data.train.template)
                 model_config["residual_scale"] = scale
                 train_ws = offset_targets(train_ws, data.train.template, scale)
                 val_ws = offset_targets(val_ws, data.val.template, scale)
+            elif residual == "schedule":
+                model_config["residual_scale"] = scale
             model = build_deep_model(job.model, params, n_channels=train_ws.n_channels, context=cfg.context_steps,
                                      n_horizons=len(cfg.horizon_steps), n_targets=1,
-                                     target_channels=data.target_channels)
+                                     target_channels=target_channels)
             n_params = count_parameters(model)
             log(f"parameters {n_params:,}")
             if note:
@@ -379,6 +463,12 @@ def run_job(
                 log("target: correction to the recipe template")
             if schedule is not None:
                 log(f"inputs + recipe plan ({model_config['n_channels'] - len(data.inputs)} columns: now and each horizon)")
+            if long_opts is not None:
+                log("장기 예측 L1: " + ", ".join(
+                    ([f"target = deviation from the recipe schedule (scale {scale:.4g})"] if long_opts["deviation"] else [])
+                    + ([f"coarse windows of {', '.join(str(c) for c in long_opts['coarse'])} rows"]
+                       if long_opts["coarse"] else [])
+                    + (["run summary"] if long_opts["summary"] else [])))
             if settings.recency_halflife_runs > 0:
                 train_ws = with_recency_weights(train_ws, cache.train_bundle, settings.recency_halflife_runs)
             training = train_model(model, train_ws, val_ws, settings, seed=job.seed, log=log, on_epoch=on_epoch)
@@ -390,10 +480,16 @@ def run_job(
                 pred = pred * scale + data.val.template[data.val.target_rows(val_idx)]
                 if save_artifacts:
                     data.template.save(job_dir)
+            if long is not None and long_opts["deviation"]:
+                pred = pred * scale + long["base"][val_idx]
             if schedule is not None and save_artifacts:  # the final test and packages rebuild the plan columns
                 assert data.template is not None
                 data.template.save(job_dir)
                 schedule.save(job_dir)
+            if long is not None and save_artifacts:  # ... and the 장기 예측 L1 inputs
+                assert data.template is not None
+                data.template.save(job_dir)
+                long["steps"].save(job_dir)
             if save_artifacts:
                 torch.save({"state_dict": model.state_dict(), "model_config": model_config}, job_dir / "model.pt")
             (job_dir / "history.json").write_text(json.dumps(training["history"], indent=1))
@@ -796,6 +892,13 @@ def predict_job(job_dir: Path, doc: dict[str, Any], model: Any, ws: WindowSet, b
         if params.get("plan"):
             ws = with_plan(ws, plan_columns(bundle, RecipeTemplate.load(job_dir), StepSchedule.load(job_dir),
                                             ws.horizons))
+        opts = long_options(params, residual)
+        if opts is not None:  # 장기 예측 L1: the same inputs and schedule forecast, from the saved template and plan
+            scale = float(doc["model_config"].get("residual_scale", 1.0))
+            ws, base = long_window_set(ws, bundle, opts, RecipeTemplate.load(job_dir), StepSchedule.load(job_dir),
+                                       scale, doc["inputs"].index(target))
+            pred = predict(model, ws, idx, batch_size=settings.eval_batch_size, amp=settings.amp)
+            return pred * scale + base if base is not None else pred
         pred = predict(model, ws, idx, batch_size=settings.eval_batch_size, amp=settings.amp)
         if residual == "template":
             template = RecipeTemplate.load(job_dir).values(bundle)

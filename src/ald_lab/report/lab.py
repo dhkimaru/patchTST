@@ -34,7 +34,8 @@ EXPLORE_GROUPS = 40  # newest searches listed in the tab
 FACTOR_NAMES = {"channel_mode": "신호 처리", "patch_seconds": "patch 길이(초)", "stride_seconds": "patch 간격(초)",
                 "d_model": "d_model", "n_heads": "head 수", "n_layers": "층 수", "d_ff": "FFN 크기", "dropout": "dropout",
                 "revin": "RevIN", "revin_center": "RevIN 기준", "train.lr": "학습률", "input_set": "입력 세트",
-                "context_seconds": "window(초)", "head_dropout": "head dropout", "kernel_seconds": "이동평균(초)"}
+                "context_seconds": "window(초)", "head_dropout": "head dropout", "kernel_seconds": "이동평균(초)",
+                "residual": "학습 대상", "multires_seconds": "다중 해상도(초)", "run_summary": "run 요약"}
 VALUE_NAMES = {"mixing": "혼합", "independent": "독립"}
 VERDICTS = {"clear": ('<span class="st good">확실</span>', False), "small": ('<span class="st">작음</span>', "작음"),
             "unclear": ('<span class="st">잡음 수준</span>', "잡음 수준"),

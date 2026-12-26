@@ -590,12 +590,15 @@ def distance_words(seconds: float) -> str:
 
 
 def distance_lines(panel: dict[str, Any], horizons: list[int], methods: tuple[tuple[str, str, str, bool], ...], *,
-                   reference_words: str, axis_labels: bool, width: int = 276, height: int = 176, top_value: float = 160.0
-                   ) -> str:
-    """장기 예측 L0, one target: each method's error at each distance with the reference (레시피 일정 평균) = 100 at
-    every distance, lines over the distances (evenly spaced, so 1 · 5 · 10 · 30 min read as steps, not as time).
-    Dashed lines know the future step times (references). A point above ``top_value`` sits on the top edge, hollow;
-    hovering a point shows the error in the target's unit."""
+                   reference_words: str, axis_labels: bool, width: int = 276, height: int = 176, top_value: float = 160.0,
+                   names: dict[str, str] | None = None) -> str:
+    """장기 예측 L0 · L1, one target: each method's error at each distance with the reference (레시피 일정 평균) = 100
+    at every distance, lines over the distances (evenly spaced, so 1 · 5 · 10 · 30 min read as steps, not as time).
+    Dashed lines are references (L0: they know the future step times; L1: the best L0 baseline). A point above
+    ``top_value`` sits on the top edge, hollow; hovering a point shows the error in the target's unit, and for a line
+    made of several methods (``names`` per distance in the method entry) which one it is (``names``: label → words)."""
+
+    names = names or {}
 
     left, right, top, bottom = (30 if axis_labels else 10), 10, 10, 24
     plot_w, plot_h = width - left - right, height - top - bottom
@@ -628,7 +631,8 @@ def distance_lines(panel: dict[str, Any], horizons: list[int], methods: tuple[tu
         out.append(f'<path class="o-lm {cls}" d="{d}"/>')
         for i, v, h in pts:
             over = v > top_value
-            tip = f"{words} · {distance_words(h)} 뒤: MAE {m['mae'][h]:.4g} {unit}"
+            name = (m.get("names") or {}).get(h)  # a line made of several methods names the one at each point
+            tip = f"{words}{f' ({names[name]})' if name in names else ''} · {distance_words(h)} 뒤: MAE {m['mae'][h]:.4g} {unit}"
             if ref.get(h):
                 tip += f" ({reference_words} {ref[h]:.4g}의 {v:.0f}%)"
             out.append(f'<g><title>{_e(tip)}</title><circle class="o-lmpt {cls}{" o-lmover" if over else ""}" '

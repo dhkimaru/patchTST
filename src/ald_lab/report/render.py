@@ -200,13 +200,16 @@ def target_name(target: str, unit: Any = None) -> str:
 LABEL_BASE = {"patchtst": "PatchTST", "patchtst_mix": "PatchTST 혼합", "lightgbm": "LightGBM", "ridge": "Ridge",
               "dlinear": "DLinear", "itransformer": "iTransformer", "gru": "GRU", "pls": "PLS", "persistence": "현재값 유지",
               "template": "레시피 평균", "schedule": "레시피 일정 평균", "mean": "학습 평균", "offset": "편차 유지",
-              "offset_plan": "편차 유지 (계획 일정)", "offset_actual": "편차 유지 (실제 일정, 참고)", "analog": "궤적 완성"}
+              "offset_plan": "편차 유지 (계획 일정)", "offset_actual": "편차 유지 (실제 일정, 참고)", "analog": "궤적 완성",
+              "patchtst_l1": "PatchTST", "patchtst_l1_norevin": "PatchTST · RevIN 끔", "patchtst_l1_dev": "PatchTST + 편차 학습",
+              "patchtst_l1_multi": "PatchTST + 다중 해상도", "patchtst_l1_both": "PatchTST + 편차 학습 + 다중 해상도"}
 LABEL_KEYS = {"d_model": "d_model {}", "patch_seconds": "patch {}초", "stride_seconds": "간격 {}초", "n_heads": "head {}",
               "n_layers": "층 {}", "d_ff": "FFN {}", "dropout": "dropout {}", "revin_center": "RevIN {}", "revin": "RevIN {}",
               "train.lr": "lr {}", "channel_mode": "{}", "num_leaves": "잎 {}", "learning_rate": "학습률 {}",
               "n_components": "성분 {}", "kernel_seconds": "이동평균 {}초", "d_rep": "표현 {}", "hidden": "hidden {}",
-              "min_child_samples": "잎 최소 {}", "objective": "손실 {}"}
-LABEL_VALUES = {"mixing": "혼합", "independent": "독립"}
+              "min_child_samples": "잎 최소 {}", "objective": "손실 {}", "residual": "학습 대상 {}",
+              "multires_seconds": "다중 해상도 {}초", "run_summary": "run 요약 {}"}
+LABEL_VALUES = {"mixing": "혼합", "independent": "독립", "schedule": "편차"}
 _LABEL = re.compile(r"^(?P<base>[^\[@#]+?)(?:#(?P<trial>\d+))?(?:\[(?P<grid>[^\]]*)\])?(?:@(?P<inp>.+))?$")
 _TOP = re.compile(r"^(?P<model>[a-z_]+?)_top(?P<rank>\d+)$")
 

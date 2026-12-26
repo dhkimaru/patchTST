@@ -21,6 +21,17 @@ targets' standardized units. A model is a *backbone* plus the shared
   They skip RevIN and the backbone: the plan at the window's last row, in the
   target's window units, goes straight into the flatten head, so the model can
   follow a planned step change it has not seen yet in the trace.
+- 장기 예측 L1 (forecasts): ``multires`` (``multires_seconds`` in configs) adds
+  one more backbone of the same kind and settings per coarse series (trailing
+  means over that many rows, as many positions as the window has rows:
+  :func:`ald_lab.training.windows.with_long_inputs`), each with its own RevIN
+  normalization; all representations feed the head, and the fine window's
+  target statistics de-normalize. ``run_summary`` appends the run summary
+  (:data:`ald_lab.models.defaults.RUN_SUMMARY`) at the window's last row to the
+  flatten head, like the plan. The learning target itself (the deviation from
+  the recipe schedule, ``residual: schedule``) is set by the runner.
+
+Input layout: ``[signals (C) | plan (P) | run summary (S) | coarse 1 (C) | … | coarse k (C)]``.
 """
 
 from __future__ import annotations
@@ -30,6 +41,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from . import defaults
+from .constraints import multires_list
 from .layers import Encoder, MovingAverage, RevIN
 
 
@@ -129,7 +142,7 @@ BACKBONES: dict[str, type[nn.Module]] = {
     "itransformer": ITransformerBackbone,
     "gru": GRUBackbone,
 }
-WRAPPER_KEYS = ("revin", "revin_center", "head", "head_dropout", "plan")
+WRAPPER_KEYS = ("revin", "revin_center", "head", "head_dropout", "plan", "multires", "run_summary")
 # Keys given in seconds in configs, converted to samples with the sampling interval.
 SECONDS_KEYS = {"patch_seconds": "patch_len", "stride_seconds": "stride", "kernel_seconds": "kernel"}
 
@@ -137,18 +150,23 @@ SECONDS_KEYS = {"patch_seconds": "patch_len", "stride_seconds": "stride", "kerne
 class SeriesModel(nn.Module):
     def __init__(self, backbone: nn.Module, *, n_channels: int, n_horizons: int, n_targets: int,
                  target_channels: list[int] | None, revin: bool = True, revin_center: str = "mean",
-                 head: str = "auto", head_dropout: float = 0.0, stats_dim: int = 64, n_plan: int = 0) -> None:
+                 head: str = "auto", head_dropout: float = 0.0, stats_dim: int = 64, n_plan: int = 0,
+                 n_summary: int = 0, branches: list[nn.Module] | None = None) -> None:
         super().__init__()
         self.backbone = backbone
         self.n_horizons, self.n_targets = n_horizons, n_targets
-        self.n_plan = int(n_plan)  # trailing plan columns (``n_channels`` counts the others)
+        self.n_signal = int(n_channels)  # signal columns of one window (the plan, summary and coarse series follow)
+        self.n_plan = int(n_plan)
+        self.n_summary = int(n_summary)
+        self.branches = nn.ModuleList(branches or [])  # one backbone per coarse series (장기 예측 L1)
         per_channel = bool(backbone.per_channel)
+        to_head = self.n_plan or self.n_summary
         if head == "auto":
-            head = "channel" if per_channel and target_channels is not None and not self.n_plan else "flatten"
+            head = "channel" if per_channel and target_channels is not None and not to_head else "flatten"
         if head == "channel" and (not per_channel or target_channels is None):
             raise ValueError("head 'channel' needs a per-channel backbone and the targets among the inputs")
-        if head == "channel" and self.n_plan:
-            raise ValueError("plan inputs go into the flatten head: use head 'flatten' or 'auto'")
+        if head == "channel" and to_head:
+            raise ValueError("plan and run summary inputs go into the flatten head: use head 'flatten' or 'auto'")
         if head not in ("channel", "flatten"):
             raise ValueError(f"head must be auto, channel or flatten: {head}")
         self.head_kind = head
@@ -157,36 +175,43 @@ class SeriesModel(nn.Module):
         self.inject = bool(revin and target_channels is None)
         self.register_buffer("target_index", torch.as_tensor(target_channels or [], dtype=torch.long))
         self.drop = nn.Dropout(head_dropout)
+        reps = 1 + len(self.branches)
         if head == "channel":
-            self.head = nn.Linear(backbone.rep_dim, n_horizons)
+            self.head = nn.Linear(backbone.rep_dim * reps, n_horizons)
         else:
-            width = backbone.rep_dim * (n_channels if per_channel else 1)
+            width = backbone.rep_dim * (n_channels if per_channel else 1) * reps
             self.stats = None
             if self.inject:
                 self.stats = nn.Sequential(nn.Linear(2 * n_channels, stats_dim), nn.GELU())
                 width += stats_dim
-            self.head = nn.Linear(width + self.n_plan, n_horizons * n_targets)
+            self.head = nn.Linear(width + self.n_plan + self.n_summary, n_horizons * n_targets)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b = x.shape[0]
-        plan = None
-        if self.n_plan:  # the plan made at the window's last row; the backbone sees the signals only
-            plan = x[:, -1, -self.n_plan:]
-            x = x[..., : -self.n_plan]
+        b, c = x.shape[0], self.n_signal
+        # the plan and the run summary are read at the window's last row; the backbones see the signals only
+        plan = x[:, -1, c : c + self.n_plan] if self.n_plan else None
+        summary = x[:, -1, c + self.n_plan : c + self.n_plan + self.n_summary] if self.n_summary else None
+        first = c + self.n_plan + self.n_summary
+        coarse = [x[..., first + i * c : first + (i + 1) * c] for i in range(len(self.branches))]
+        x = x[..., :c]
         if self.revin is not None:
             x, mean, std = self.revin(x)
-        rep = self.backbone(x)
+            coarse = [self.revin(z)[0] for z in coarse]
+        reps = [self.backbone(x), *(branch(z) for branch, z in zip(self.branches, coarse))]
         if self.head_kind == "channel":
-            out = self.head(self.drop(rep[:, self.target_index, :])).transpose(1, 2)
+            picked = torch.cat([rep[:, self.target_index, :] for rep in reps], dim=-1)
+            out = self.head(self.drop(picked)).transpose(1, 2)
         else:
-            flat = rep.reshape(b, -1)
+            flat = torch.cat([rep.reshape(b, -1) for rep in reps], dim=-1)
             if self.inject:
                 flat = torch.cat([flat, self.stats(torch.cat([mean, std], dim=-1).reshape(b, -1))], dim=-1)
             if plan is not None:
                 if self.denorm:  # in the target's window units, the scale the head's output has before de-normalizing
-                    first = self.target_index[:1]
-                    plan = (plan - mean[:, 0, first]) / std[:, 0, first]
+                    target = self.target_index[:1]
+                    plan = (plan - mean[:, 0, target]) / std[:, 0, target]
                 flat = torch.cat([flat, plan], dim=-1)
+            if summary is not None:
+                flat = torch.cat([flat, summary], dim=-1)
             out = self.head(self.drop(flat)).view(b, self.n_horizons, self.n_targets)
         if self.denorm:
             out = out * std[:, :, self.target_index] + mean[:, :, self.target_index]
@@ -194,12 +219,15 @@ class SeriesModel(nn.Module):
 
 
 def resolve_params(params: dict[str, Any], sample_seconds: float) -> dict[str, Any]:
-    """Convert ``*_seconds`` keys to sample counts for the chosen sampling interval."""
+    """Convert ``*_seconds`` keys to sample counts for the chosen sampling interval (``multires_seconds`` →
+    ``multires``, a list)."""
 
     out = {}
     for key, value in params.items():
         if key in SECONDS_KEYS:
             out[SECONDS_KEYS[key]] = max(1, round(float(value) / sample_seconds))
+        elif key == "multires_seconds":
+            out["multires"] = [max(1, round(s / sample_seconds)) for s in multires_list(value)]
         else:
             out[key] = value
     return out
@@ -211,21 +239,37 @@ def plan_width(params: dict[str, Any], n_horizons: int) -> int:
     return 1 + int(n_horizons) if params.get("plan") else 0
 
 
+def summary_width(params: dict[str, Any]) -> int:
+    """Run summary columns a model with these params reads (``run_summary: true``, 장기 예측 L1)."""
+
+    return len(defaults.RUN_SUMMARY) if params.get("run_summary") else 0
+
+
 def build_deep_model(name: str, params: dict[str, Any], *, n_channels: int, context: int,
                      n_horizons: int, n_targets: int, target_channels: list[int] | None) -> SeriesModel:
-    """``n_channels`` counts every input column, the plan columns (:func:`plan_width`) included."""
+    """``n_channels`` counts every input column: the plan (:func:`plan_width`) and run summary
+    (:func:`summary_width`) columns and every coarse series (``multires``) included."""
 
     if name not in BACKBONES:
         raise ValueError(f"unknown deep model {name!r}; choose from {sorted(BACKBONES)}")
     n_plan = plan_width(params, n_horizons)
     if n_plan >= n_channels:
         raise ValueError(f"plan inputs need signal columns besides the {n_plan} plan columns")
+    n_summary = summary_width(params)
+    n_coarse = len(params.get("multires") or ())
+    signals, rest = divmod(n_channels - n_plan - n_summary, 1 + n_coarse)
+    if rest or signals <= 0:
+        raise ValueError(f"{n_channels} input columns do not split into {1 + n_coarse} equal windows of signals "
+                         f"plus {n_plan} plan and {n_summary} run summary columns")
     backbone_params = {k: v for k, v in params.items() if k not in WRAPPER_KEYS}
-    backbone = BACKBONES[name](n_channels=n_channels - n_plan, context=context, **backbone_params)
+    backbone = BACKBONES[name](n_channels=signals, context=context, **backbone_params)
+    branches = [BACKBONES[name](n_channels=signals, context=context, **backbone_params) for _ in range(n_coarse)]
     return SeriesModel(
         backbone,
-        n_channels=n_channels - n_plan,
+        n_channels=signals,
         n_plan=n_plan,
+        n_summary=n_summary,
+        branches=branches,
         n_horizons=n_horizons,
         n_targets=n_targets,
         target_channels=target_channels,

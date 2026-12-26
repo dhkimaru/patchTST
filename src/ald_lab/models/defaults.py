@@ -30,6 +30,10 @@ OFFSET = {"timing": "plan", "max_train_windows": 300_000}
 # ``analog`` (궤적 완성): the k most similar moments of the train runs (same step, one per run) and what followed them.
 # Distance units: ``pos_seconds`` of position in the step, one spread of the deviation, ``run_minutes`` of run time.
 ANALOG = {"k": 16, "pos_seconds": 2.0, "run_minutes": 30.0, "max_memory": 1_000_000, "max_fit_windows": 100_000}
+# 장기 예측 L1 run summary (``run_summary: true`` on a deep forecast), read at the window's last row: hours since the run
+# started, hours spent in ALD cycles so far, log(1 + minutes in the current step), log(1 + minutes the train runs' step
+# plan leaves in it). Order = column order (``classic.run_summary_columns``).
+RUN_SUMMARY = ("run_hours", "cycle_hours", "step_minutes_log", "step_left_log")
 
 # Run-level thickness models (about 60 runs, so small trees).
 VM_LIGHTGBM = {"n_estimators": 300, "learning_rate": 0.03, "num_leaves": 7, "min_child_samples": 5}

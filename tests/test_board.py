@@ -495,3 +495,46 @@ def test_long_horizon_card_indexes_every_method_to_the_recipe_schedule(tmp_path)
     waiting = ops.z_long({"ledger": None, "requests": [{"name": board.LONG_EXPERIMENT, "status": "queued"}]})
     assert "대기열에 있음" in waiting and "제안을 넣으면" not in waiting
 
+
+def test_long_horizon_l1_card_puts_each_patchtst_variant_against_the_best_l0_baseline(tmp_path):
+    """장기 예측 L1: the PatchTST variants indexed to L1's own 레시피 일정 평균 (= 100), plus the L0 baseline that was
+    best at each distance as one dashed line (indexed to the same reference) whose points name the method; the table
+    names the most accurate PatchTST variant per distance. No card before L1 is queued."""
+
+    from ald_lab.report import ops
+
+    def runs(base, stamp, values):
+        exp = tmp_path / "experiments" / base / stamp
+        out = []
+        for label, (near, far) in values.items():
+            job = f"VG11__{label}"
+            (exp / "jobs" / job).mkdir(parents=True)
+            out.append({"base": base, "stamp": stamp, "status": "완료", "job_status": "ok", "target": "VG11", "unit": "Torr",
+                        "label": label, "mae": (near + far) / 2, "mae_60s": near, "mae_1800s": far, "exp_dir": str(exp),
+                        "job_id": job})
+        return out
+
+    l0 = runs(board.LONG_EXPERIMENT, "20261227-010000", {"schedule": (1.0, 2.0), "offset_plan": (0.5, 2.4),
+                                                         "template": (0.1, 0.2)})
+    l1 = runs(board.LONG_L1_EXPERIMENT, "20261228-010000", {"schedule": (1.0, 2.0), "persistence": (0.4, 9.0),
+                                                            "patchtst_l1": (0.3, 4.0), "patchtst_l1_dev": (0.35, 1.5),
+                                                            "patchtst_l1_norevin": (0.25, 3.0)})
+    ledger = pd.DataFrame(l0 + l1)
+    data = board.long_l1_rows(ledger)
+    vg = data["targets"][0]
+    assert data["stamp"] == "20261228-010000" and data["horizons"] == [60, 1800]
+    assert vg["methods"]["l0_best"]["names"] == {60: "offset_plan", 1800: "schedule"}  # not the step-time reference
+    assert vg["methods"]["l0_best"]["index"] == {60: pytest.approx(50.0), 1800: pytest.approx(100.0)}
+    assert vg["methods"]["patchtst_l1_dev"]["index"][1800] == pytest.approx(75.0)
+    assert vg["best_patchtst"] == {60: "patchtst_l1_norevin", 1800: "patchtst_l1_dev"}
+    assert board.long_l1_rows(pd.DataFrame(l0)) is None
+
+    card = ops.z_long_l1({"ledger": ledger})
+    assert card.count('class="o-sm"') == 1 and "PatchTST 기법별" in card
+    assert "L0 최선 기준선 (편차 유지) · 1분 뒤: MAE 0.5 Torr (레시피 일정 평균 1의 50%)" in card
+    assert "+ 편차 학습 · 30분 뒤: MAE 1.5 Torr (레시피 일정 평균 2의 75%)" in card
+    assert "<b>PatchTST · RevIN 끔</b> 25" in card and "L0 최선 레시피 일정 평균 100" in card
+    assert ops.z_long_l1({"ledger": pd.DataFrame(l0)}) == "" and ops.z_long_l1({"ledger": None}) == ""
+    waiting = ops.z_long_l1({"ledger": None, "requests": [{"name": board.LONG_L1_EXPERIMENT, "status": "running"}]})
+    assert "진행 중" in waiting and "PatchTST 기법별" in waiting
+

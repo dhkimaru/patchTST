@@ -262,6 +262,16 @@ class StepSchedule:
         remaining = np.where(has, np.maximum(np.nan_to_num(d, nan=0.0) - pos, 0.0), 0.0)
         return (~has)[:, None] | (ahead[None, :] < remaining[:, None])
 
+    def left(self, key: np.ndarray, pos: np.ndarray) -> np.ndarray:
+        """Samples the plan leaves in each (key, pos)'s current step ``(n,)``: its typical duration minus the position,
+        never below 0; a step never seen ending (it lasts, as in :meth:`future`) counts as ``cap`` samples."""
+
+        key = np.asarray(key, dtype=np.int64)
+        pos = np.asarray(pos, dtype=np.float64)
+        known = pd.Series({k: v for k, v in self.duration.items() if k in self.next}, dtype="float64")
+        d = pd.Series(key).map(known).to_numpy(dtype=np.float64)
+        return np.where(np.isnan(d), float(self.cap), np.maximum(np.nan_to_num(d, nan=0.0) - pos, 0.0))
+
     def save(self, directory: Path) -> None:
         (directory / "schedule.json").write_text(json.dumps(
             {"cap": self.cap, "duration": {str(k): v for k, v in self.duration.items()},
@@ -295,6 +305,44 @@ def plan_columns(bundle: Bundle, template: RecipeTemplate, schedule: StepSchedul
     return out
 
 
+def schedule_forecast(recipe: RecipeTemplate, plan: StepSchedule, key: np.ndarray, pos: np.ndarray,
+                      horizons: tuple[int, ...] | list[int], chunk: int = 200_000) -> np.ndarray:
+    """The ``schedule`` baseline's forecast ``(n, H, T)`` made at rows whose step is (key, pos) ``(n,)``: the recipe mean
+    where the train runs' step plan puts the run after each horizon. Looked up ``chunk`` rows at a time."""
+
+    key, pos = np.asarray(key), np.asarray(pos)
+    ahead = np.asarray(list(horizons), dtype=np.int64)
+    parts = []
+    for start in range(0, len(key), chunk):
+        keys, at = plan.future(key[start : start + chunk], pos[start : start + chunk], ahead)
+        values = recipe.lookup(keys.reshape(-1), at.reshape(-1))
+        parts.append(values.reshape(len(keys), len(ahead), -1).astype(np.float32))
+    width = len(recipe.overall) if recipe.overall is not None else 1
+    return np.concatenate(parts) if parts else np.zeros((0, len(ahead), width), dtype=np.float32)
+
+
+def run_summary_columns(bundle: Bundle, plan: StepSchedule) -> np.ndarray:
+    """The 장기 예측 L1 run summary at every row ``(rows, len(RUN_SUMMARY))`` (:data:`defaults.RUN_SUMMARY`): hours since
+    the run's first row, hours spent in ALD cycles since then, log(1 + minutes in the current step) and log(1 + minutes
+    the train runs' step plan leaves in it). Each row reads its own run up to itself only."""
+
+    n = bundle.n_rows
+    rows = np.arange(n, dtype=np.int64)
+    run = np.asarray(bundle.run_index)
+    first = np.r_[True, run[1:] != run[:-1]] if n else np.zeros(0, dtype=bool)
+    start = np.maximum.accumulate(np.where(first, rows, 0)) if n else rows
+    sec = float(bundle.sample_seconds)
+    cycle = np.asarray(bundle.in_cycle, dtype=np.float64)
+    total = np.cumsum(cycle)
+    before = (total - cycle)[start]  # cycle rows before the run's first row
+    out = np.empty((n, len(defaults.RUN_SUMMARY)), dtype=np.float32)
+    out[:, 0] = (rows - start) * sec / 3600.0
+    out[:, 1] = (total - before) * sec / 3600.0
+    out[:, 2] = np.log1p(np.asarray(bundle.step_pos, dtype=np.float64) * sec / 60.0)
+    out[:, 3] = np.log1p(plan.left(np.asarray(bundle.step_key), np.asarray(bundle.step_pos)) * sec / 60.0)
+    return out
+
+
 class Schedule(ClassicModel):
     """Recipe template at the step the recipe plan puts at the target time (no future timing from the trace)."""
 
@@ -305,9 +353,8 @@ class Schedule(ClassicModel):
         if recipe is None or plan is None:
             raise ValueError("the recipe template and step schedule were not attached to this window set")
         ends = ws.ends_np[idx]
-        keys, pos = plan.future(np.asarray(ws.step_key)[ends], np.asarray(ws.step_pos)[ends], np.asarray(ws.horizons))
-        values = recipe.lookup(keys.reshape(-1), pos.reshape(-1))
-        return values.reshape(len(idx), len(ws.horizons), -1).astype(np.float32)
+        return schedule_forecast(recipe, plan, np.asarray(ws.step_key)[ends], np.asarray(ws.step_pos)[ends],
+                                 ws.horizons)
 
 
 

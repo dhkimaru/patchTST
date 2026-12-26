@@ -1,0 +1,59 @@
+# 장기 예측 L1 (12-26 사용자 결정 "L1 준비 시작"): PatchTST에 기법 3(레시피 일정 대비 편차 학습)과 기법 4(다중 해상도 · run 요약)를
+# 하나씩 더해 L0과 같은 8개 대상 · 같은 거리(1 · 5 · 10 · 30분) · 같은 채점 시점(30분 뒤가 run 안인 시점)에서 비교한다.
+# - 기준: 11월 장기 예측의 PatchTST 설정(신호 혼합, patch 16초, 층 6)에 1단계에서 나았던 학습 방식(MAE 손실, 학습률 3e-4,
+#   epoch 120 · patience 15)을 쓴다. 최소 30 epoch는 조기 종료하지 않는다(11월에 조기 종료가 일찍 걸려 덜 학습된 적이 있음).
+#   RevIN 켬(온도 · RF에 유리했음)과 끔(APC · VG11에 유리했음)을 둘 다 기준으로 둔다.
+# - 편차 학습(residual: schedule): 레시피 일정 평균(L0의 schedule, 미리 알 수 있는 정보만)을 바탕에 깔고 모델은 그 차이만 학습한다.
+#   입력에 '지금 편차' 신호가 하나 더 들어가고 RevIN은 편차를 기준으로 정규화하므로, 수준은 레시피가 맡는다.
+# - 다중 해상도(multires_seconds): 지금 window(1초 × 192) 외에 10초 · 60초 묶음 192개(32분 · 3.2시간)를 함께 본다.
+#   run 시작 전이나 시간 끊김 앞은 읽지 않고 가장 이른 묶음을 반복한다. 묶음마다 같은 구조의 PatchTST를 하나씩 더 둔다.
+# - run 요약(run_summary): run 경과 시간, 사이클 진행 시간, 지금 step 경과, 학습 run 기준으로 지금 step에 남은 시간을
+#   window 마지막 시점에서 head에 넣는다.
+# - 레시피 일정 평균과 현재값 유지는 CPU로 같이 돌려 이 실험 안에서 100 기준을 다시 잰다(같은 시점이라 L0과 같은 값).
+# 다중 해상도 값은 쉼표 없이 적는다(대시보드 폼이 쉼표에서 값을 나눔). study 표시가 있어 채택 판정 · 최고 기록에는 섞이지
+# 않고 누적 기록과 진행 현황의 장기 예측 그림에 들어간다.
+name: l1_long_patchtst
+study: long_l1
+task: forecast
+description: 장기 예측 L1 · PatchTST + 편차 학습 · 다중 해상도 (1분 ~ 30분 뒤)
+targets: [VG11, APCValveMon, TempAct_U, TempAct_C, TempAct_L, MFCMon_L.POS, MFCMon_P.POS, AUXMon_R.PWR]
+data:
+  split: split_v2
+  sample_seconds: 1.0
+  region: all
+  inputs: all
+window:
+  context_seconds: 192
+  horizons_seconds: [60, 300, 600, 1800]
+train:
+  batch_size: 1024
+  max_epochs: 120
+  min_epochs: 30
+  windows_per_epoch: 200000
+  patience: 15
+  loss: mae
+  lr: 0.0003
+seeds: [42, 43]
+models:
+  - persistence
+  - schedule                 # 레시피 일정 평균 = 100 기준
+  - name: patchtst           # PatchTST 그대로 (RevIN 켬)
+    label: patchtst_l1
+    params: {channel_mode: mixing, patch_seconds: 16, stride_seconds: 8, d_model: 128, n_heads: 16, n_layers: 6,
+             d_ff: 512}
+  - name: patchtst           # RevIN 끔
+    label: patchtst_l1_norevin
+    params: {channel_mode: mixing, patch_seconds: 16, stride_seconds: 8, d_model: 128, n_heads: 16, n_layers: 6,
+             d_ff: 512, revin: false}
+  - name: patchtst           # + 편차 학습 (기법 3)
+    label: patchtst_l1_dev
+    params: {channel_mode: mixing, patch_seconds: 16, stride_seconds: 8, d_model: 128, n_heads: 16, n_layers: 6,
+             d_ff: 512, residual: schedule}
+  - name: patchtst           # + 다중 해상도 · run 요약 (기법 4)
+    label: patchtst_l1_multi
+    params: {channel_mode: mixing, patch_seconds: 16, stride_seconds: 8, d_model: 128, n_heads: 16, n_layers: 6,
+             d_ff: 512, multires_seconds: "10·60", run_summary: true}
+  - name: patchtst           # + 둘 다 (기법 3 · 4)
+    label: patchtst_l1_both
+    params: {channel_mode: mixing, patch_seconds: 16, stride_seconds: 8, d_model: 128, n_heads: 16, n_layers: 6,
+             d_ff: 512, residual: schedule, multires_seconds: "10·60", run_summary: true}

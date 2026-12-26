@@ -70,16 +70,19 @@ MULTIPLE_GROUPS = ((("cycle",), "가상 센서 · 0.5초 사이클 전용", "사
                    (("full05",), "가상 센서 · 0.5초 공정 전체", "사이클 밖 MAE"),
                    (("full1", "forecast"), "가상 센서 1초 · 미래값 예측", "검증 MAE"))
 PARAM_ORDER = ("norm", "patch_seconds", "stride_seconds", "window.context_seconds", "n_layers", "d_model", "n_heads",
-               "d_ff", "dropout", "attn_dropout", "head_dropout", "revin", "revin_center", "channel_mode", "train.lr",
-               "train.batch_size", "train.weight_decay", "train.lr_schedule", "train.warmup_epochs",
-               "train.max_epochs")
+               "d_ff", "dropout", "attn_dropout", "head_dropout", "revin", "revin_center", "channel_mode", "residual",
+               "multires_seconds", "run_summary", "train.lr", "train.batch_size", "train.weight_decay",
+               "train.lr_schedule", "train.warmup_epochs", "train.max_epochs")
 PARAM_NAMES = {"norm": "정규화", "patch_seconds": "patch 길이", "stride_seconds": "patch 간격",
                "window.context_seconds": "window", "n_layers": "층 수", "d_model": "d_model", "n_heads": "head 수",
                "d_ff": "d_ff", "dropout": "dropout", "attn_dropout": "attention dropout", "head_dropout": "head dropout",
-               "revin": "RevIN", "revin_center": "RevIN 기준", "channel_mode": "신호 처리", "train.lr": "학습률",
+               "revin": "RevIN", "revin_center": "RevIN 기준", "channel_mode": "신호 처리", "residual": "학습 대상",
+               "multires_seconds": "다중 해상도", "run_summary": "run 요약", "train.lr": "학습률",
                "train.batch_size": "batch", "train.weight_decay": "weight decay", "train.lr_schedule": "학습률 일정",
                "train.warmup_epochs": "warmup epoch", "train.max_epochs": "epoch 상한"}
 VALUE_WORDS = {"mixing": "섞음", "independent": "신호별", "plateau": "정체 시 낮춤", "cosine": "코사인"}
+RESIDUAL_WORDS = {"auto": "값 그대로", "none": "값 그대로", "schedule": "레시피 일정 대비 편차",
+                  "template": "레시피 평균 대비 보정"}
 RECORD_LIMIT = 300  # requests listed in 누적 기록
 QUEUE_SHOWN = 6  # queue lines shown before the rest is folded
 KEEP_WORDS = "결정은 기록에 남고, 나중에 아래 '결정한 탐색' 목록에서 바꿀 수 있습니다."  # (12-21: no button was left to change it)
@@ -640,6 +643,63 @@ def z_long(state: dict[str, Any]) -> str:
     return card(f'{title} <span class="o-cnt">대상 {len(data["targets"])}개</span>', body, sub=sub)
 
 
+def _long_l1_cell(panel: dict[str, Any], h: int) -> str:
+    """The L1 table cell of one target and distance: the most accurate PatchTST variant (index against 레시피 일정 평균
+    = 100, MAE) and the best L0 baseline at that distance."""
+
+    words = board.LONG_L1_WORDS | {lab: w for lab, w, _, _ in board.LONG_METHODS}
+    label = (panel.get("best_patchtst") or {}).get(h)
+    m = panel["methods"].get(label) if label else None
+    if not m or h not in m["mae"]:
+        return "<td>-</td>"
+    index = (m.get("index") or {}).get(h)
+    out = f"<b>{_e(words.get(label, label))}</b>" + (f" {index:.0f}" if index is not None else "")
+    out += f' <span class="o-sub">MAE {m["mae"][h]:.3g}</span>'
+    base = panel["methods"].get("l0_best") or {}
+    if h in (base.get("index") or {}):
+        name = (base.get("names") or {}).get(h)
+        out += f'<br><span class="o-sub">L0 최선 {_e(words.get(name, name or ""))} {base["index"][h]:.0f}</span>'
+    return f"<td>{out}</td>"
+
+
+def z_long_l1(state: dict[str, Any]) -> str:
+    """장기 예측 L1: per target, the PatchTST variants' error at 1 · 5 · 10 · 30 min against 레시피 일정 평균 (= 100),
+    with the best L0 baseline as the bar to clear. No card before L1 is queued."""
+
+    data = board.long_l1_rows(state.get("ledger"))
+    title = "장기 예측 L1 · PatchTST 기법별 오차"
+    if not data or not data["targets"]:
+        queued = {q.get("status") for q in state.get("requests") or []
+                  if q.get("name") == board.LONG_L1_EXPERIMENT and not q.get("undone")} & {"queued", "running"}
+        if not queued:
+            return ""
+        chip = st("run", "진행 중") if "running" in queued else st("", "대기열에 있음")
+        return card(title, '<p class="o-empty">끝난 대상부터 PatchTST 기법별 1 · 5 · 10 · 30분 뒤 오차 그림이 생깁니다.</p>',
+                    sub=chip)
+    horizons = data["horizons"]
+    words = board.LONG_L1_WORDS | {lab: w for lab, w, _, _ in board.LONG_METHODS}
+    panels = []
+    for i, panel in enumerate(data["targets"]):
+        unit = panel.get("unit") or "단위 미확인"
+        svg = oc.distance_lines(panel, horizons, board.LONG_L1_METHODS, reference_words="레시피 일정 평균",
+                                axis_labels=i % 4 == 0, names=words)
+        panels.append(f'<div class="o-sm"><b>{_e(board.short_target(panel["target"]))} '
+                      f'<span class="o-sub">{_e(unit)}</span></b>{svg}</div>')
+    head = "".join(f"<th>{_e(oc.distance_words(h))} 뒤</th>" for h in horizons)
+    rows = "".join(f'<tr><td>{_e(board.short_target(p["target"]))}<br><span class="o-sub">{_e(p.get("unit") or "단위 미확인")}'
+                   f'</span></td>{"".join(_long_l1_cell(p, h) for h in horizons)}</tr>' for p in data["targets"])
+    table = (f'<details class="o-fold" data-key="long-l1-table"><summary>거리마다 가장 나은 PatchTST (표, RevIN 끔 포함 · '
+             f'숫자 = 레시피 일정 평균 대비 · 아래 줄 = 같은 거리의 L0 최선 기준선)</summary><table class="o-tab"><thead><tr>'
+             f"<th>대상</th>{head}</tr></thead><tbody>{rows}</tbody></table></details>")
+    lines = [(f"o-lline {cls}", w) for _, w, cls, _ in board.LONG_L1_METHODS]
+    body = (legend([("o-lline o-lm-sched", "레시피 일정 평균 = 100"), *lines]) + '<div class="o-lgrid">' + "".join(panels)
+            + "</div>" + table)
+    chip = st("run", "진행 중") if data["running"] else st("good", "끝남")
+    sub = (f"{chip} <span>세로 = 레시피 일정 평균을 100으로 둔 오차 (낮을수록 좋음) · 점선 = 거리마다 가장 나은 L0 기준선 · "
+           "위쪽 끝 빈 점 = 160 넘음 · L0과 같은 시점들에서 잼 · seed 평균 · 점에 마우스를 올리면 MAE</span>")
+    return card(f'{title} <span class="o-cnt">대상 {len(data["targets"])}개</span>', body, sub=sub)
+
+
 def _card_title(view: dict[str, Any], group: tuple[str, ...]) -> str:
     name = board.short_target(view.get("target", ""))
     if view.get("replaced_by"):
@@ -693,7 +753,8 @@ def progress_screen(state: dict[str, Any], zones: dict[str, str]) -> str:
             + '<div class="o-row3">' + zone("progress-pairs", zones["progress-pairs"])
             + zone("progress-forecast", zones["progress-forecast"]) + zone("progress-cv", zones["progress-cv"]) + "</div>"
             + zone("progress-p1", zones["progress-p1"]) + zone("progress-fcx", zones["progress-fcx"])
-            + zone("progress-long", zones["progress-long"]) + zone("progress-multiples", zones["progress-multiples"]))
+            + zone("progress-long", zones["progress-long"]) + zone("progress-long-l1", zones["progress-long-l1"])
+            + zone("progress-multiples", zones["progress-multiples"]))
 
 
 # ----------------------------------------------------------------------------- 결정할 일
@@ -877,6 +938,13 @@ def _value(key: str, value: Any) -> str:
         return "-"
     if isinstance(value, bool):
         return "켬" if value else "끔"
+    if key == "residual":
+        return RESIDUAL_WORDS.get(str(value), str(value))
+    if key == "multires_seconds":  # 장기 예측 L1: coarse bin lengths, a list or text such as "10·60"
+        from ..models.constraints import multires_list
+
+        bins = multires_list(value)
+        return " · ".join(f"{b:g}초" for b in bins) if bins else "없음"
     if key.endswith("seconds"):
         return f"{float(value):g}초"
     if key in ("train.lr", "train.weight_decay"):
@@ -899,7 +967,8 @@ def change_words(key: str, old: Any, new: Any) -> str:
     words = {"norm": {"layer": "배치 통계 대신 시점마다 정규화", "batch": "시점마다 대신 배치 통계로 정규화"},
              "train.lr_schedule": {"plateau": "개선이 멈추면 학습률을 낮춤", "cosine": "학습률을 코사인으로 서서히 낮춤"},
              "revin_center": {"last": "입력을 마지막 값 기준으로 맞춤", "mean": "입력을 평균 기준으로 맞춤"},
-             "channel_mode": {"mixing": "신호를 섞어 봄", "independent": "신호마다 따로 봄"}}
+             "channel_mode": {"mixing": "신호를 섞어 봄", "independent": "신호마다 따로 봄"},
+             "residual": {"schedule": "레시피 일정 평균은 그대로 두고 편차만 학습", "auto": "값을 그대로 학습"}}
     if key in words:
         return words[key].get(str(new), "")
     if key == "revin":
@@ -1710,7 +1779,7 @@ def zones(state: dict[str, Any], *, live: bool) -> dict[str, str]:
         "top-pill": running_pill(state),
         "progress-gantt": z_gantt(state), "progress-pairs": z_pairs(state), "progress-forecast": z_forecast(state),
         "progress-cv": z_cv(state), "progress-p1": z_p1(state), "progress-fcx": z_fcx(state),
-        "progress-long": z_long(state), "progress-multiples": z_multiples(state),
+        "progress-long": z_long(state), "progress-long-l1": z_long_l1(state), "progress-multiples": z_multiples(state),
         "decide-props": proposal_rows(report, state, live) if report else "",
         "decide-acts": proposal_actions(report, state) if report and live else "",
         "decide-chip": report_chip(state, report) if report else "",
