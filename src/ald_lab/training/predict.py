@@ -10,6 +10,8 @@ validation set reproduces its validation error.
 
 Output: one row per prediction with the time it was made, the step, and for
 each horizon the predicted value (and the measured one when the CSV has it).
+Models with a stored 90% range (구간 예측, :mod:`ald_lab.intervals`) add its
+lower and upper ends (``low_+<h>s``, ``high_+<h>s``).
 Thickness models give one row per run.
 """
 
@@ -24,12 +26,23 @@ import numpy as np
 import pandas as pd
 
 from ..data.raw import list_trace_files, read_trace_csv, run_id_from_path
+from ..intervals import FILE as RANGE_FILE
+from ..intervals import range_columns
 from .config import ExperimentConfig, apply_smoke, load_experiment
 from .prepare import bundle_from_traces
 
 
 class PredictError(ValueError):
     """Raised when a model folder or the given traces cannot be used."""
+
+
+def _ranges(model_dir: Path) -> dict[str, Any] | None:
+    """The 90% range bounds stored with the model (구간 예측, ``intervals_validation.json``), if any."""
+
+    try:
+        return json.loads((Path(model_dir) / RANGE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def experiment_for(model_dir: Path) -> ExperimentConfig:
@@ -100,6 +113,7 @@ def predict_traces(model_dir: str | Path, files: list[Path], *, device: str = "c
     ends = ws.ends_np
     out = meta.iloc[ends][["run_id", "timestamp", "step_name"]].reset_index(drop=True)
     out["in_cycle"] = np.asarray(bundle.in_cycle)[ends]
+    ranges = _ranges(model_dir)
     for i, h in enumerate(doc["horizons_seconds"]):
         suffix = "" if float(h) == 0 else f"_+{float(h):g}s"
         if y_true is not None:
@@ -107,6 +121,9 @@ def predict_traces(model_dir: str | Path, files: list[Path], *, device: str = "c
         out[f"pred{suffix}"] = y_pred[:, i, 0]
         if recipe is not None:
             out[f"recipe{suffix}"] = recipe[:, i, 0]
+        band = range_columns(ranges, f"{float(h):g}s", y_pred[:, i, 0], out["in_cycle"].to_numpy()) if ranges else None
+        if band is not None:  # 구간 예측: the validation runs' 90% range around the prediction
+            out[f"low{suffix}"], out[f"high{suffix}"] = band
     out.attrs.update(target=target, unit=_unit(model_dir), has_actual=y_true is not None)
     return out
 

@@ -13,6 +13,7 @@ the server or company PCs and never go into Git.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import shutil
 from datetime import datetime
@@ -30,7 +31,17 @@ PACKAGE_FILES = (
     "job.json", "metrics_validation.json", "metrics_test.json", "history.json", "train.log",
     "model.pt", "classic.json", "ridge.npz", "lightgbm.joblib", "analog.npz",
     "template.parquet", "template_step.parquet", "template_overall.json", "schedule.json",
+    "intervals_validation.json",  # 구간 예측: the 90% range bounds for new traces (ald-predict)
 )
+
+
+def _fill_ranges(job_dir: Path) -> None:
+    """Compute the 90% range of a job that predates 구간 예측 so its package carries one (never fails an export)."""
+
+    from ..intervals import job_intervals
+
+    with contextlib.suppress(Exception):
+        job_intervals(job_dir)
 
 
 def _safe(text: str) -> str:
@@ -54,6 +65,7 @@ def export_models(exp_dir: str | Path, paths: LabPaths, *, scope: str = "best", 
     for pick in picks:
         folder = package / _safe(f"{pick['target']}__{pick['label']}")
         folder.mkdir()
+        _fill_ranges(pick["job_dir"])
         for name in PACKAGE_FILES:
             if (pick["job_dir"] / name).is_file():
                 shutil.copyfile(pick["job_dir"] / name, folder / name)
@@ -88,6 +100,7 @@ def _copy_job(job_dir: Path, folder: Path) -> dict[str, Any]:
     """Copy one job's weights and settings into ``folder`` (with its experiment.yaml, so ald-predict finds it)."""
 
     folder.mkdir(parents=True)
+    _fill_ranges(job_dir)
     for name in PACKAGE_FILES:
         if (job_dir / name).is_file():
             shutil.copyfile(job_dir / name, folder / name)

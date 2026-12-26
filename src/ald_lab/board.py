@@ -918,10 +918,8 @@ LONG_PEEKS = {label for label, _, _, peeks in LONG_METHODS if peeks}
 LONG_ORDER = ("VG11", "APCValveMon", "TempAct_U", "TempAct_C", "TempAct_L", "MFCMon_L.POS", "MFCMon_P.POS", "AUXMon_R.PWR")
 
 
-def long_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT) -> dict[str, Any] | None:
-    """장기 예측 L0 from the newest run of ``experiment``: per target each method's MAE at each distance (seeds
-    averaged), its change against 레시피 일정 평균 (= 100), and per job the error split by whether the step changed in
-    between and the p90 (``metrics_validation.json``). None before the experiment has any result."""
+def _long_jobs(ledger: pd.DataFrame | None, experiment: str) -> tuple[pd.DataFrame, str, list[int]] | None:
+    """The finished jobs of the newest run of a 장기 예측 experiment, its stamp and its distances (seconds)."""
 
     if ledger is None or not len(ledger) or "base" not in ledger:
         return None
@@ -933,6 +931,18 @@ def long_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT) ->
     stamp = str(rows["stamp"].max())
     rows = rows[rows["stamp"] == stamp]
     horizons = sorted(int(c[4:-1]) for c in rows.columns if re.fullmatch(r"mae_\d+s", str(c)) and rows[c].notna().any())
+    return rows, stamp, horizons
+
+
+def long_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT) -> dict[str, Any] | None:
+    """장기 예측 L0 from the newest run of ``experiment``: per target each method's MAE at each distance (seeds
+    averaged), its change against 레시피 일정 평균 (= 100), and per job the error split by whether the step changed in
+    between and the p90 (``metrics_validation.json``). None before the experiment has any result."""
+
+    picked = _long_jobs(ledger, experiment)
+    if picked is None:
+        return None
+    rows, stamp, horizons = picked
     targets = []
     for target in sorted(rows["target"].unique(), key=lambda t: (LONG_ORDER.index(t) if t in LONG_ORDER else 99, t)):
         group = rows[rows["target"] == target]
@@ -1002,6 +1012,82 @@ def long_l1_rows(ledger: pd.DataFrame | None) -> dict[str, Any] | None:
             best[h] = min(deep)[1] if deep else None
         panel["best_patchtst"] = best
     return data
+
+
+RANGE_LOW_COVERAGE = 0.85  # a 90% range that held fewer windows than this on the runs left out is flagged
+
+
+def long_range_rows(ledger: pd.DataFrame | None, experiment: str = LONG_EXPERIMENT,
+                    deadline: float | None = None) -> dict[str, Any] | None:
+    """구간 예측 of a 장기 예측 experiment's newest run: per target each method's 90% range at each distance (seed
+    mean of :func:`ald_lab.intervals.job_intervals`, filled in for jobs that predate it), its width against
+    레시피 일정 평균's range (= 100), coverage on the runs left out and the narrowest method whose coverage held
+    (not those given the future step times). Past ``deadline`` (``time.monotonic()``) only ranges already kept are
+    read and the rest are counted as ``pending`` (the screen fills them on its next refreshes). None before the
+    experiment has a job with stored predictions."""
+
+    import time
+
+    from .intervals import job_intervals
+
+    picked = _long_jobs(ledger, experiment)
+    if picked is None:
+        return None
+    rows, stamp, horizons = picked
+    targets, low, pending = [], 0, 0
+
+    def doc_of(job: pd.Series) -> dict[str, Any] | None:
+        nonlocal pending
+        folder = Path(str(job["exp_dir"])) / "jobs" / str(job["job_id"])
+        doc = job_intervals(folder, compute=deadline is None or time.monotonic() < deadline)
+        if doc is None and deadline is not None and time.monotonic() >= deadline and (
+                folder / "predictions_val.parquet").is_file():
+            pending += 1
+        return doc
+
+    for target in sorted(rows["target"].unique(), key=lambda t: (LONG_ORDER.index(t) if t in LONG_ORDER else 99, t)):
+        group = rows[rows["target"] == target]
+        unit = str(group["unit"].dropna().iloc[0]) if group["unit"].notna().any() else ""
+        methods: dict[str, dict[str, Any]] = {}
+        for label, part in group.groupby("label"):
+            docs = [doc_of(job) for _, job in part.iterrows()]
+            docs = [d for d in docs if d]
+            if not docs:
+                continue
+            entry: dict[str, Any] = {"mae": {}, "coverage": {}, "worst": {}, "cycle": {}, "other": {}, "note": {},
+                                     "seeds": len(docs)}
+            for h in horizons:
+                found = [d["by_horizon"].get(f"{h}s") for d in docs]
+                found = [f for f in found if f and f.get("width") is not None]
+                if not found:
+                    continue
+                entry["mae"][h] = float(np.mean([f["width"] for f in found]))  # the chart reads "mae": here the width
+                entry["coverage"][h] = float(np.mean([f["coverage"] for f in found]))
+                entry["worst"][h] = float(min(f["worst_run"] for f in found))
+                for g in ("cycle", "other"):
+                    values = [f[f"width_{g}"] for f in found if f.get(f"width_{g}") is not None]
+                    entry[g][h] = float(np.mean(values)) if values else None
+                entry["note"][h] = (f"포함 {entry['coverage'][h] * 100:.1f}% · 가장 낮은 run {entry['worst'][h] * 100:.0f}%"
+                                    + (" · 85% 미만" if entry["coverage"][h] < RANGE_LOW_COVERAGE else ""))
+            if entry["mae"]:
+                methods[str(label)] = entry
+        if not methods:
+            continue
+        ref = (methods.get(LONG_REFERENCE) or {}).get("mae") or {}
+        for m in methods.values():
+            m["index"] = {h: v / ref[h] * 100 for h, v in m["mae"].items() if ref.get(h)}
+        best = {}
+        for h in horizons:
+            fair = [(m["mae"][h], label) for label, m in methods.items()
+                    if h in m["mae"] and label not in LONG_PEEKS and m["coverage"][h] >= RANGE_LOW_COVERAGE]
+            best[h] = min(fair)[1] if fair else None
+        low += sum(1 for label, m in methods.items() if label not in LONG_PEEKS
+                   for h in m["coverage"] if m["coverage"][h] < RANGE_LOW_COVERAGE)
+        targets.append({"target": target, "unit": unit, "methods": methods, "best": best})
+    if not targets and not pending:
+        return None
+    return {"stamp": stamp, "horizons": horizons, "targets": targets, "experiment": experiment, "low": low,
+            "pending": pending}
 
 
 def _read_json(path: Path) -> Any:

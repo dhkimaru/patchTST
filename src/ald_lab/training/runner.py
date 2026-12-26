@@ -31,6 +31,7 @@ import torch
 
 from ..data.columns import load_column_dictionary
 from ..data.splits import RunSplit, load_split
+from ..intervals import job_intervals
 from ..journal import Journal
 from ..models.classic import (CLASSIC_REGISTRY, PLAN_MODELS, TEMPLATE_MODELS, RecipeTemplate, StepSchedule,
                               plan_columns, run_summary_columns, schedule_forecast)
@@ -554,6 +555,16 @@ def run_job(
         if SAVE_VALIDATION_PREDICTIONS and save_artifacts:
             _validation_predictions(cache.val_bundle, data.val, val_idx, y_true, y_pred, cfg.horizon_labels).to_parquet(
                 job_dir / "predictions_val.parquet", index=False)
+            try:  # 구간 예측: the 90% range from these predictions (never fails the job)
+                ranges = job_intervals(job_dir)
+            except Exception as exc:  # noqa: BLE001
+                log(f"90% range skipped: {type(exc).__name__}: {exc}")
+                ranges = None
+            if ranges and ranges.get("by_horizon"):
+                far, band = list(ranges["by_horizon"].items())[-1]
+                if band.get("width") is not None:
+                    log(f"90% range at {far}: width {band['width']:.4g} {unit}".rstrip()
+                        + f", coverage {band['coverage'] * 100:.1f}% (worst run {band['worst_run'] * 100:.0f}%)")
 
         speed = ""
         if training.get("windows_per_second"):

@@ -591,12 +591,14 @@ def distance_words(seconds: float) -> str:
 
 def distance_lines(panel: dict[str, Any], horizons: list[int], methods: tuple[tuple[str, str, str, bool], ...], *,
                    reference_words: str, axis_labels: bool, width: int = 276, height: int = 176, top_value: float = 160.0,
-                   names: dict[str, str] | None = None) -> str:
+                   names: dict[str, str] | None = None, value_words: str = "MAE") -> str:
     """장기 예측 L0 · L1, one target: each method's error at each distance with the reference (레시피 일정 평균) = 100
     at every distance, lines over the distances (evenly spaced, so 1 · 5 · 10 · 30 min read as steps, not as time).
     Dashed lines are references (L0: they know the future step times; L1: the best L0 baseline). A point above
     ``top_value`` sits on the top edge, hollow; hovering a point shows the error in the target's unit, and for a line
-    made of several methods (``names`` per distance in the method entry) which one it is (``names``: label → words)."""
+    made of several methods (``names`` per distance in the method entry) which one it is (``names``: label → words).
+    ``value_words`` names the value (구간 예측 draws the 90% range width) and a method's ``note`` per distance is added
+    to its tooltip."""
 
     names = names or {}
 
@@ -632,9 +634,12 @@ def distance_lines(panel: dict[str, Any], horizons: list[int], methods: tuple[tu
         for i, v, h in pts:
             over = v > top_value
             name = (m.get("names") or {}).get(h)  # a line made of several methods names the one at each point
-            tip = f"{words}{f' ({names[name]})' if name in names else ''} · {distance_words(h)} 뒤: MAE {m['mae'][h]:.4g} {unit}"
+            tip = (f"{words}{f' ({names[name]})' if name in names else ''} · {distance_words(h)} 뒤: "
+                   f"{value_words} {m['mae'][h]:.4g} {unit}")
             if ref.get(h):
                 tip += f" ({reference_words} {ref[h]:.4g}의 {v:.0f}%)"
+            if (m.get("note") or {}).get(h):
+                tip += f" · {m['note'][h]}"
             out.append(f'<g><title>{_e(tip)}</title><circle class="o-lmpt {cls}{" o-lmover" if over else ""}" '
                        f'cx="{x(i):.1f}" cy="{y(v):.1f}" r="4"/></g>')
     return _svg(width, height, out, f"{panel.get('target', '')} 거리별 오차")

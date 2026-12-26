@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import time
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -84,6 +85,7 @@ VALUE_WORDS = {"mixing": "섞음", "independent": "신호별", "plateau": "정�
 RESIDUAL_WORDS = {"auto": "값 그대로", "none": "값 그대로", "schedule": "레시피 일정 대비 편차",
                   "template": "레시피 평균 대비 보정"}
 RECORD_LIMIT = 300  # requests listed in 누적 기록
+RANGE_BUDGET_SECONDS = 3.0  # 구간 예측: time one refresh may spend filling ranges of jobs that predate it (~0.2 s each)
 QUEUE_SHOWN = 6  # queue lines shown before the rest is folded
 KEEP_WORDS = "결정은 기록에 남고, 나중에 아래 '결정한 탐색' 목록에서 바꿀 수 있습니다."  # (12-21: no button was left to change it)
 P1_WORDS = {"need": "빼면 나빠짐", "drop": "빼면 좋아짐", "same": "차이 작음", "wait": "대기", "fail": "실패", "skip": "해당 없음"}
@@ -700,6 +702,67 @@ def z_long_l1(state: dict[str, Any]) -> str:
     return card(f'{title} <span class="o-cnt">대상 {len(data["targets"])}개</span>', body, sub=sub)
 
 
+def _range_cell(panel: dict[str, Any], h: int, words: dict[str, str]) -> str:
+    """The range table cell of one target and distance: the narrowest method whose 90% range held, its width (against
+    레시피 일정 평균's range = 100), coverage on the runs left out, and the width inside and outside ALD cycles."""
+
+    label = (panel.get("best") or {}).get(h)
+    m = panel["methods"].get(label) if label else None
+    if not m or h not in m["mae"]:
+        return "<td>-</td>"
+    index = (m.get("index") or {}).get(h)
+    out = f"<b>{_e(words.get(label, label))}</b>" + (f" {index:.0f}" if index is not None else "")
+    out += f' <span class="o-sub">폭 {m["mae"][h]:.3g} · 포함 {m["coverage"][h] * 100:.0f}%</span>'
+    parts = [f"{name} {m[g][h]:.3g}" for g, name in (("cycle", "사이클 안"), ("other", "밖")) if m[g].get(h) is not None]
+    if parts:
+        out += f'<br><span class="o-sub">{_e(" · ".join(parts))}</span>'
+    return f"<td>{out}</td>"
+
+
+def z_long_range(state: dict[str, Any]) -> str:
+    """구간 예측 (L+ 후보): per target, each method's 90% range width at 1 · 5 · 10 · 30 min against 레시피 일정 평균's
+    range (= 100), from the newest of L1 and L0 that has stored predictions. No card before either has one."""
+
+    ledger = state.get("ledger")
+    deadline = time.monotonic() + RANGE_BUDGET_SECONDS  # ranges not kept yet are computed a few seconds at a time
+    data, l1 = board.long_range_rows(ledger, board.LONG_L1_EXPERIMENT, deadline=deadline), True
+    if data is None:
+        data, l1 = board.long_range_rows(ledger, deadline=deadline), False
+    if not data:
+        return ""
+    title = f'장기 예측 · 90% 범위 <span class="o-cnt">{"L1 PatchTST 기법별" if l1 else "L0 기준선별"}'
+    if not data["targets"]:
+        return card(title + "</span>", f'<p class="o-sub">검증 예측 {data["pending"]}개에서 범위를 계산하는 중 '
+                    "(화면이 새로 고쳐질 때마다 이어서 계산, 처음 한 번만)</p>", sub=st("run", "계산 중"))
+    methods = tuple(m for m in board.LONG_L1_METHODS if m[0] != "l0_best") if l1 else board.LONG_METHODS
+    words = board.LONG_L1_WORDS | {lab: w for lab, w, _, _ in board.LONG_METHODS} | {
+        board.LONG_REFERENCE: "레시피 일정 평균"}
+    horizons = data["horizons"]
+    panels = []
+    for i, panel in enumerate(data["targets"]):
+        unit = panel.get("unit") or "단위 미확인"
+        svg = oc.distance_lines(panel, horizons, methods, reference_words="레시피 일정 평균의 범위",
+                                axis_labels=i % 4 == 0, value_words="90% 범위 폭")
+        panels.append(f'<div class="o-sm"><b>{_e(board.short_target(panel["target"]))} '
+                      f'<span class="o-sub">{_e(unit)}</span></b>{svg}</div>')
+    head = "".join(f"<th>{_e(oc.distance_words(h))} 뒤</th>" for h in horizons)
+    rows = "".join(f'<tr><td>{_e(board.short_target(p["target"]))}<br><span class="o-sub">{_e(p.get("unit") or "단위 미확인")}'
+                   f'</span></td>{"".join(_range_cell(p, h, words) for h in horizons)}</tr>' for p in data["targets"])
+    table = (f'<details class="o-fold" data-key="long-range-table"><summary>거리마다 가장 좁은 범위 (표, 포함률 85% 이상 · '
+             f'미래 step 시각을 아는 참고는 빼고 · 숫자 = 레시피 일정 평균의 범위 대비 · 폭은 대상 칸의 단위)</summary>'
+             f'<table class="o-tab"><thead><tr><th>대상</th>{head}</tr></thead><tbody>{rows}</tbody></table></details>')
+    lines = [(f"o-lline {cls}", w + (" (참고)" if peeks else "")) for _, w, cls, peeks in methods]
+    body = (legend([("o-lline o-lm-sched", "레시피 일정 평균의 범위 = 100"), *lines]) + '<div class="o-lgrid">'
+            + "".join(panels) + "</div>" + table)
+    chip = (st("warn", f"포함률 85% 미만 {data['low']}곳") if data["low"] else st("good", "포함률 맞음"))
+    if data["pending"]:
+        chip += " " + st("run", f"계산 중 {data['pending']}개 남음")
+    sub = (f"{chip} <span>세로 = 레시피 일정 평균의 90% 범위 폭을 100으로 둔 폭 (낮을수록 좁고 쓸모 있음) · "
+           "범위 = 예측 + 검증 오차의 5% ~ 95% 구간, 사이클 안 · 밖을 따로 맞춤 · 검증 run 하나씩 빼고 맞춘 범위를 "
+           "뺀 run에서 잼 · 점에 마우스를 올리면 폭과 포함률</span>")
+    return card(f'{title} · 대상 {len(data["targets"])}개</span>', body, sub=sub)
+
+
 def _card_title(view: dict[str, Any], group: tuple[str, ...]) -> str:
     name = board.short_target(view.get("target", ""))
     if view.get("replaced_by"):
@@ -754,6 +817,7 @@ def progress_screen(state: dict[str, Any], zones: dict[str, str]) -> str:
             + zone("progress-forecast", zones["progress-forecast"]) + zone("progress-cv", zones["progress-cv"]) + "</div>"
             + zone("progress-p1", zones["progress-p1"]) + zone("progress-fcx", zones["progress-fcx"])
             + zone("progress-long", zones["progress-long"]) + zone("progress-long-l1", zones["progress-long-l1"])
+            + zone("progress-long-range", zones["progress-long-range"])
             + zone("progress-multiples", zones["progress-multiples"]))
 
 
@@ -1779,7 +1843,8 @@ def zones(state: dict[str, Any], *, live: bool) -> dict[str, str]:
         "top-pill": running_pill(state),
         "progress-gantt": z_gantt(state), "progress-pairs": z_pairs(state), "progress-forecast": z_forecast(state),
         "progress-cv": z_cv(state), "progress-p1": z_p1(state), "progress-fcx": z_fcx(state),
-        "progress-long": z_long(state), "progress-long-l1": z_long_l1(state), "progress-multiples": z_multiples(state),
+        "progress-long": z_long(state), "progress-long-l1": z_long_l1(state), "progress-long-range": z_long_range(state),
+        "progress-multiples": z_multiples(state),
         "decide-props": proposal_rows(report, state, live) if report else "",
         "decide-acts": proposal_actions(report, state) if report and live else "",
         "decide-chip": report_chip(state, report) if report else "",

@@ -85,6 +85,10 @@ def test_forecast_package_matches_validation(lab, tmp_path):  # noqa: F811
     for h in ("2", "4"):
         mae = float((frame[f"pred_+{h}s"] - frame[f"actual_+{h}s"]).abs().mean())
         assert mae == pytest.approx(validation["by_horizon"][f"{h}s"], rel=1e-4)
+        # 구간 예측: the package carries the validation runs' 90% range, which holds about 90% of them
+        inside = frame[f"actual_+{h}s"].between(frame[f"low_+{h}s"], frame[f"high_+{h}s"]).mean()
+        assert 0.85 <= inside <= 0.99 and (frame[f"low_+{h}s"] <= frame[f"high_+{h}s"]).all()
+    assert (folder / "intervals_validation.json").is_file()
     # ald-predict --html: the same player, one series per run
     from ald_lab.training.predict import main as predict_main
 

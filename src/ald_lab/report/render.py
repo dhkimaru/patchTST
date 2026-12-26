@@ -1221,6 +1221,7 @@ MODULE_ROLES = {
     "training.trainer": "딥러닝 학습 루프 (조기 종료, bf16)", "training.evaluate": "오차 지표, 강점·약점 문장",
     "training.vm": "두께 예측 (run 단위)", "training.predict": "새 CSV 예측", "training.export": "모델 패키지",
     "training.selection": "대상별 대표 모델 고르기 (검증 기준)",
+    "intervals": "구간 예측: 저장된 검증 예측으로 90% 범위 (run 하나씩 빼고 포함률 · 폭, 학습 없음)",
     "models.deep": "PatchTST · iTransformer · DLinear · GRU", "models.classic": "기준선 · Ridge · LightGBM",
     "models.layers": "딥러닝 공통 층", "models.defaults": "모델 기본 설정값", "models.cards": "모델·과제 설명 문구",
     "report.collect": "보고서에 넣을 결과 모으기", "report.render": "보고서 HTML 만들기",
